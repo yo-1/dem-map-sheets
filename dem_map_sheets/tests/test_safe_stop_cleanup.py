@@ -51,8 +51,9 @@ class SafeStopCleanupTests(unittest.TestCase):
     def _owned(self, root):
         out=Path(root)/'out';out.mkdir()
         source=out/'01_source_dem';source.mkdir()
-        return out,source,{'dirs':{out:dp._identity(out),source:dp._identity(source)},
-                           'files':{}}
+        owned={'dirs':{},'files':{},'token':'test-owner','marker_name':'.dem_run_owner'}
+        dp._mark_directory(out,owned);dp._mark_directory(source,owned)
+        return out,source,owned
 
     def test_owned_only_and_empty(self):
         with tempfile.TemporaryDirectory() as root:
@@ -73,7 +74,7 @@ class SafeStopCleanupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             out,source,owned=self._owned(root)
             sheet=out/'02_merged_sheets';sheet.mkdir()
-            owned['dirs'][sheet]=dp._identity(sheet)
+            dp._mark_directory(sheet,owned)
             product=sheet/'sheet.tif';product.write_bytes(b'sheet')
             merged=out/'02_merged_dem.tif';merged.write_bytes(b'merged')
             owned['files'].update({product:dp._product_identity(product),merged:dp._product_identity(merged)})
@@ -122,7 +123,7 @@ class SafeStopCleanupTests(unittest.TestCase):
             owned['files'][dest]=dp._product_identity(dest)
             original=Path.unlink
             def blocked(path,*args,**kwargs):
-                if path==dest:raise PermissionError('locked')
+                if path.parent==source and path.name.startswith('.safe_stop_'):raise PermissionError('locked')
                 return original(path,*args,**kwargs)
             with mock.patch.object(Path,'unlink',blocked):
                 result=dp._cleanup_safe_stop(out,owned)
@@ -136,3 +137,41 @@ class SafeStopCleanupTests(unittest.TestCase):
             self.assertEqual(record['status'],'failed')
             self.assertEqual(record['failure_detail']['role'],'input_declared')
             self.assertEqual(record['safe_stop_cleanup'],result)
+
+    def test_root_replacement_does_not_write_or_prune_external(self):
+        with tempfile.TemporaryDirectory() as root:
+            out,source,owned=self._owned(root)
+            out.rename(Path(root)/'original')
+            out.mkdir();(out/'work').mkdir();(out/'work'/'diagnostic.txt').write_text('external')
+            exc=NoDataCollisionError('collision')
+            result=dp._cleanup_safe_stop(out,owned)
+            self.assertEqual(result['status'],'failed')
+            dp._record_failure(out,out/'work',{},exc,Feedback(),cleanup=result,owned=owned)
+            self.assertFalse((out/'run.json').exists())
+            self.assertEqual((out/'work'/'diagnostic.txt').read_text(),'external')
+
+    def test_reused_inode_metadata_does_not_authorize_deletion(self):
+        with tempfile.TemporaryDirectory() as root:
+            out,source,owned=self._owned(root)
+            dest=source/'dem_00001.tif';dest.write_bytes(b'original')
+            old=dp._product_identity(dest)
+            owned['files'][dest]=old[:2]+(old[2]-1,)+old[3:]
+            result=dp._cleanup_safe_stop(out,owned)
+            self.assertEqual(result['status'],'failed')
+            self.assertEqual(dest.read_bytes(),b'original')
+
+    def test_swap_between_check_and_rename_retains_substitute(self):
+        with tempfile.TemporaryDirectory() as root:
+            out,source,owned=self._owned(root)
+            dest=source/'dem_00001.tif';dest.write_bytes(b'original')
+            owned['files'][dest]=dp._product_identity(dest)
+            replace=os.replace
+            def swap(src,dst):
+                if Path(src)==dest:
+                    dest.rename(source/'original.tif')
+                    dest.write_bytes(b'external')
+                return replace(src,dst)
+            with mock.patch.object(dp.os,'replace',side_effect=swap):
+                result=dp._cleanup_safe_stop(out,owned)
+            self.assertEqual(result['status'],'failed')
+            self.assertEqual(dest.read_bytes(),b'external')

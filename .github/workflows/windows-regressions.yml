@@ -45,6 +45,9 @@ jobs:
             ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_auto_removes_registered_sheet_and_merged_dem'),
             ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_replaced_regular_file_is_retained'),
             ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_unlink_failure_preserves_original_and_records_residual'),
+            ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_root_replacement_does_not_write_or_prune_external'),
+            ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_reused_inode_metadata_does_not_authorize_deletion'),
+            ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_swap_between_check_and_rename_retains_substitute'),
           ]
           failed = []
           for module, test in tests:

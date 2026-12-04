@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import sys
+import uuid
 import numpy as np
 from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, crs_of, discover, nodata_collision_error, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
 from .map_sheets import intersecting_sheets, dimensions
@@ -25,7 +26,44 @@ def _product_identity(path):
     info=os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise OSError('not an ordinary file')
-    return info.st_dev,info.st_ino
+    return info.st_dev,info.st_ino,info.st_ctime_ns,info.st_mtime_ns,info.st_size
+
+
+def _owned_directory(path,owned):
+    if _identity(path)!=owned['dirs'][path]:return False
+    marker=path/owned['marker_name']
+    try:
+        return marker.read_text(encoding='ascii')==owned['token'] and not marker.is_symlink()
+    except (OSError,UnicodeError):return False
+
+
+def _mark_directory(path,owned):
+    owned['dirs'][path]=_identity(path)
+    (path/owned['marker_name']).write_text(owned['token'],encoding='ascii')
+
+
+def _remove_owned_markers(owned):
+    for directory in owned['dirs']:
+        if _owned_directory(directory,owned):
+            try:(directory/owned['marker_name']).unlink()
+            except OSError:pass
+
+
+def _remove_verified_product(path,expected):
+    """Move to a private sibling first; never delete a substituted file."""
+    quarantine=path.with_name('.safe_stop_'+uuid.uuid4().hex)
+    os.replace(path,quarantine)
+    try:
+        moved=_product_identity(quarantine)
+        if (moved[0],moved[1],moved[3],moved[4])!=(expected[0],expected[1],expected[3],expected[4]):
+            try:
+                if not os.path.lexists(path):os.replace(quarantine,path)
+            except OSError:pass
+            raise OSError('generated file was replaced; retained at '+str(quarantine.name if quarantine.exists() else path.name))
+        quarantine.unlink()
+    except BaseException:
+        # A lock or a failed comparison leaves a discoverable residual.
+        raise
 
 
 def _cleanup_safe_stop(out,owned):
@@ -37,7 +75,7 @@ def _cleanup_safe_stop(out,owned):
     result={'status':'completed','removed':[],'remaining':[]}
     out=Path(out)
     try:
-        if _identity(out)!=owned['dirs'][out]:
+        if not _owned_directory(out,owned):
             raise OSError('run output directory was replaced')
     except (OSError,ValueError) as exc:
         return {'status':'failed','removed':[],'remaining':[{'path':'.','reason':str(exc)}]}
@@ -45,7 +83,7 @@ def _cleanup_safe_stop(out,owned):
         if directory==out:continue
         rel=directory.relative_to(out).as_posix()
         try:
-            if _identity(directory)!=owned['dirs'][directory]:
+            if not _owned_directory(directory,owned):
                 raise OSError('generated directory was replaced')
             # os.scandir does not follow links; only explicitly named products
             # may be removed. Unknown entries remain for investigation.
@@ -53,18 +91,17 @@ def _cleanup_safe_stop(out,owned):
                 names=[entry.name for entry in entries]
             for name in names:
                 path=directory/name
+                if name==owned['marker_name']:continue
                 if path not in owned['files']:
                     result['remaining'].append({'path':path.relative_to(out).as_posix(),'reason':'not registered'})
                     continue
                 try:
                     if _product_identity(path)!=owned['files'][path]:
                         raise OSError('generated file was replaced')
-                    path.unlink()
+                    _remove_verified_product(path,owned['files'][path])
                     result['removed'].append(path.relative_to(out).as_posix())
                 except OSError as exc:
                     result['remaining'].append({'path':path.relative_to(out).as_posix(),'reason':str(exc)})
-            try:directory.rmdir()
-            except OSError:pass
         except (OSError,ValueError) as exc:
             result['remaining'].append({'path':rel,'reason':str(exc)})
     merged=out/'02_merged_dem.tif'
@@ -72,7 +109,7 @@ def _cleanup_safe_stop(out,owned):
         try:
             if _product_identity(merged)!=owned['files'][merged]:
                 raise OSError('generated file was replaced')
-            merged.unlink();result['removed'].append(merged.name)
+            _remove_verified_product(merged,owned['files'][merged]);result['removed'].append(merged.name)
         except FileNotFoundError:pass
         except OSError as exc:result['remaining'].append({'path':merged.name,'reason':str(exc)})
     if result['remaining']:result['status']='failed'
@@ -206,10 +243,14 @@ def prune_work_after_failure(work,keep_suffixes=('.log','.stderr','.stdout','.js
     return removed,retained
 
 
-def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None):
+def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None,owned=None):
     """Prune the failed run's work directory (unless keep_work) and
     record the failure in run.json. Never raises."""
     try:
+        if owned is not None and not _owned_directory(Path(out),owned):
+            print('run output directory was replaced; failure recording skipped',file=sys.stderr)
+            return
+        if owned is not None:_remove_owned_markers(owned)
         keep=bool(config.get('keep_work',False))
         removed=None;retained=None
         if keep:
@@ -232,11 +273,18 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
         # nothing partial masquerades as a deliverable.
         try:
             outputs_present=[]
-            for path in sorted(Path(out).rglob('*')):
-                rel=path.relative_to(out)
-                if not path.is_symlink() and path.is_file() and rel.parts[0]!='work' and path.name!='run.json':
-                    outputs_present.append({'path':rel.as_posix(),
-                        'bytes':path.stat().st_size})
+            def visit(directory):
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        info=entry.stat(follow_symlinks=False)
+                        rel=Path(entry.path).relative_to(out)
+                        if os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:continue
+                        if stat.S_ISDIR(info.st_mode):
+                            if rel.parts[0]!='work':visit(entry.path)
+                        elif stat.S_ISREG(info.st_mode) and rel.parts[0]!='work' and entry.name not in ('run.json',owned['marker_name'] if owned else ''):
+                            outputs_present.append({'path':rel.as_posix(),'bytes':info.st_size})
+            visit(out)
+            outputs_present.sort(key=lambda item:item['path'])
         except OSError:
             outputs_present='unknown'
         record={'status':'cancelled' if (feedback is not None and feedback.isCanceled() and not isinstance(exc,NoDataCollisionError)) else 'failed',
@@ -481,7 +529,7 @@ def _merge_auto(c,groups,out,gdal,osr,feedback=None,owned=None):
     cell=float(c['cell_size']);all_vrts=[g['vrt'] for g in groups]
     zone=_zone_from_dataset(all_vrts[0],gdal,osr);bounds=_union_bounds(all_vrts,gdal)
     sheet_dir=out/'02_merged_sheets';sheet_dir.mkdir()
-    if owned is not None:owned['dirs'][sheet_dir]=_identity(sheet_dir)
+    if owned is not None:_mark_directory(sheet_dir,owned)
     width_m,height_m=dimensions(2500);width=int(round(width_m/cell));height=int(round(height_m/cell))
     if abs(width*cell-width_m)>1e-6 or abs(height*cell-height_m)>1e-6:
         raise ValueError('Automatic sheet priority requires cell size to divide 2000 m and 1500 m exactly')
@@ -633,7 +681,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             +'（対象CRSが解釈できません。有効なCRS（例：EPSG:6677）を指定してください）') from exc
     out=Path(output_dir);out.mkdir(parents=True,exist_ok=False)
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
-    owned={'dirs':{out:_identity(out),source_dir:_identity(source_dir)},'files':{}}
+    owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
+    _mark_directory(out,owned);_mark_directory(source_dir,owned)
     c['inputs']=discover(c['inputs'],'',c,feedback)
     mat_notes=[]
     try:
@@ -696,13 +745,17 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             'proj_epsg_version':proj_epsg_version(osr),
             'work_retained':'all' if config.get('keep_work') else 'none'}
         # 成功時のみ SHA-256 を計算（失敗経路は計算しない）。キャンセルは尊重する。
+        _remove_owned_markers(owned)
         manifest['provenance']=build_success_provenance(config,out,c['inputs'],gdal,osr,report,
             (feedback.isCanceled if feedback is not None else None))
         if manifest['provenance']['status']=='incomplete':output_warnings.append('provenance_incomplete')
     except BaseException as exc:
         cleanup=_cleanup_safe_stop(out,owned) if isinstance(exc,NoDataCollisionError) else None
-        _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr,cleanup)
+        if not isinstance(exc,NoDataCollisionError):_remove_owned_markers(owned)
+        _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr,cleanup,owned if isinstance(exc,NoDataCollisionError) else None)
+        _remove_owned_markers(owned)
         raise
+    _remove_owned_markers(owned)
     (out/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
     if not config.get('keep_work',False):shutil.rmtree(work,ignore_errors=True)
     return manifest
