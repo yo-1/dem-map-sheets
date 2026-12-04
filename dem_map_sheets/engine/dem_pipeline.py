@@ -21,6 +21,13 @@ def _identity(path):
     return info.st_dev,info.st_ino
 
 
+def _product_identity(path):
+    info=os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError('not an ordinary file')
+    return info.st_dev,info.st_ino
+
+
 def _cleanup_safe_stop(out,owned):
     """Remove only generated DEMs in directories created by this run.
 
@@ -50,9 +57,8 @@ def _cleanup_safe_stop(out,owned):
                     result['remaining'].append({'path':path.relative_to(out).as_posix(),'reason':'not registered'})
                     continue
                 try:
-                    info=os.lstat(path)
-                    if not stat.S_ISREG(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                        raise OSError('not an ordinary file')
+                    if _product_identity(path)!=owned['files'][path]:
+                        raise OSError('generated file was replaced')
                     path.unlink()
                     result['removed'].append(path.relative_to(out).as_posix())
                 except OSError as exc:
@@ -64,9 +70,8 @@ def _cleanup_safe_stop(out,owned):
     merged=out/'02_merged_dem.tif'
     if merged in owned['files']:
         try:
-            info=os.lstat(merged)
-            if not stat.S_ISREG(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise OSError('not an ordinary file')
+            if _product_identity(merged)!=owned['files'][merged]:
+                raise OSError('generated file was replaced')
             merged.unlink();result['removed'].append(merged.name)
         except FileNotFoundError:pass
         except OSError as exc:result['remaining'].append({'path':merged.name,'reason':str(exc)})
@@ -449,8 +454,8 @@ def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None,owned=None):
         rasters=[];group_notes=[]
         for path in prepared['inputs']:
             counter+=1;dest=source_dir/f'dem_{counter:05d}.tif'
-            if owned is not None:owned['files'].add(dest)
             rasters.append(materialize_geotiff(path,dest,gdal,output_nodata_of(c),group_notes))
+            if owned is not None:owned['files'][dest]=_product_identity(dest)
         if group_notes:report.setdefault('nodata_value_collisions',[]).extend(group_notes)
         auto_year=_report_year(report)
         if meta['survey_year'] is None and auto_year is not None:meta['survey_year']=auto_year
@@ -493,8 +498,8 @@ def _merge_auto(c,groups,out,gdal,osr,feedback=None,owned=None):
         scored.sort()
         ordered=[groups[i]['vrt'] for _,i,_ in scored]  # low -> high; GDAL VRT last valid pixel wins
         dest=sheet_dir/f'{sheet.code}.tif'
-        if owned is not None:owned['files'].add(dest)
         merge_geotiffs(ordered,dest,gdal,False,(sheet.west,sheet.south,sheet.east,sheet.north),width,height,output_nodata_of(c))
+        if owned is not None:owned['files'][dest]=_product_identity(dest)
         written.append(str(dest))
         ranking=[]
         for rank,(_,i,coverage) in enumerate(reversed(scored),1):
@@ -506,8 +511,8 @@ def _merge_auto(c,groups,out,gdal,osr,feedback=None,owned=None):
             feedback.pushInfo(f'Priority sheet {sheet.code}: {Path(ranking[0]["source"]).name}')
             feedback.setProgress(min(65,10+55*number/max(1,len(candidates))))
     if not written:raise ValueError('Automatic priority produced no nonempty map sheets（自動優先順位の結果、対象範囲に重なる図郭が1件もありませんでした。入力DEMの範囲と座標系が対象地域に合っているか、優先順位メタデータの対象範囲を確認してください）')
-    if owned is not None:owned['files'].add(out/'02_merged_dem.tif')
     merged=merge_geotiffs(written,out/'02_merged_dem.tif',gdal,False,output_nodata=output_nodata_of(c))
+    if owned is not None:owned['files'][out/'02_merged_dem.tif']=_product_identity(merged)
     return merged,dict(mode='automatic',plane_zone=zone,sheet_level=2500,
         criteria=['survey_year_desc','accuracy_m_asc','ground_density_desc','sheet_coverage_desc'],
         missing_values='known values outrank unknown values at each criterion',sheet_count=len(written),decisions=decisions)
@@ -628,7 +633,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             +'（対象CRSが解釈できません。有効なCRS（例：EPSG:6677）を指定してください）') from exc
     out=Path(output_dir);out.mkdir(parents=True,exist_ok=False)
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
-    owned={'dirs':{out:_identity(out),source_dir:_identity(source_dir)},'files':set()}
+    owned={'dirs':{out:_identity(out),source_dir:_identity(source_dir)},'files':{}}
     c['inputs']=discover(c['inputs'],'',c,feedback)
     mat_notes=[]
     try:
@@ -645,9 +650,9 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             for i,path in enumerate(prepared['inputs'],1):
                 if feedback is not None and feedback.isCanceled():raise RuntimeError('Cancelled（処理がキャンセルされました。途中まで生成された出力ファイルは不完全なため、使用しないでください）')
                 dest=source_dir/f'dem_{i:05d}.tif'
-                owned['files'].add(dest)
                 try:
                     materialized.append(materialize_geotiff(path,dest,gdal,out_nd,mat_notes))
+                    owned['files'][dest]=_product_identity(dest)
                 except NoDataCollisionError:
                     # A collision stop is a specification decision,
                     # not an unreadable input: keep its message intact.
@@ -655,8 +660,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
                 except Exception as exc:
                     raise ValueError(_invalid_raster_reason(path,exc)) from exc
                 if feedback is not None:feedback.setProgress(min(55,5+50*i/max(1,len(prepared['inputs']))))
-            owned['files'].add(out/'02_merged_dem.tif')
             merged=merge_geotiffs(materialized,out/'02_merged_dem.tif',gdal,first_wins=(mode=='first'),output_nodata=out_nd)
+            owned['files'][out/'02_merged_dem.tif']=_product_identity(merged)
             priority_report={'mode':mode}
         # An output with no valid cells at all (e.g. a 5x5 m input
         # rendered at a 10 m cell, whose single output pixel centre
