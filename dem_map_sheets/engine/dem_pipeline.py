@@ -5,12 +5,74 @@ import json
 import math
 import os
 import shutil
+import stat
 import sys
 import numpy as np
 from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, crs_of, discover, nodata_collision_error, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
 from .map_sheets import intersecting_sheets, dimensions
 from .run_record import finalize_run_record
 from .provenance import build_failure_provenance, build_success_provenance
+
+
+def _identity(path):
+    info=os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('Run output directory is not an ordinary directory')
+    return info.st_dev,info.st_ino
+
+
+def _cleanup_safe_stop(out,owned):
+    """Remove only generated DEMs in directories created by this run.
+
+    Never traverse a link/reparse point or an unexpected directory. A failed
+    deletion is recorded without replacing the original NoData exception.
+    """
+    result={'status':'completed','removed':[],'remaining':[]}
+    out=Path(out)
+    try:
+        if _identity(out)!=owned['dirs'][out]:
+            raise OSError('run output directory was replaced')
+    except (OSError,ValueError) as exc:
+        return {'status':'failed','removed':[],'remaining':[{'path':'.','reason':str(exc)}]}
+    for directory in sorted(owned['dirs'],key=lambda p:len(p.parts),reverse=True):
+        if directory==out:continue
+        rel=directory.relative_to(out).as_posix()
+        try:
+            if _identity(directory)!=owned['dirs'][directory]:
+                raise OSError('generated directory was replaced')
+            # os.scandir does not follow links; only explicitly named products
+            # may be removed. Unknown entries remain for investigation.
+            with os.scandir(directory) as entries:
+                names=[entry.name for entry in entries]
+            for name in names:
+                path=directory/name
+                if path not in owned['files']:
+                    result['remaining'].append({'path':path.relative_to(out).as_posix(),'reason':'not registered'})
+                    continue
+                try:
+                    info=os.lstat(path)
+                    if not stat.S_ISREG(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise OSError('not an ordinary file')
+                    path.unlink()
+                    result['removed'].append(path.relative_to(out).as_posix())
+                except OSError as exc:
+                    result['remaining'].append({'path':path.relative_to(out).as_posix(),'reason':str(exc)})
+            try:directory.rmdir()
+            except OSError:pass
+        except (OSError,ValueError) as exc:
+            result['remaining'].append({'path':rel,'reason':str(exc)})
+    merged=out/'02_merged_dem.tif'
+    if merged in owned['files']:
+        try:
+            info=os.lstat(merged)
+            if not stat.S_ISREG(info.st_mode) or (os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise OSError('not an ordinary file')
+            merged.unlink();result['removed'].append(merged.name)
+        except FileNotFoundError:pass
+        except OSError as exc:result['remaining'].append({'path':merged.name,'reason':str(exc)})
+    if result['remaining']:result['status']='failed'
+    elif not result['removed']:result['status']='empty'
+    return result
 
 
 def _has_valid_cells(path,gdal):
@@ -139,7 +201,7 @@ def prune_work_after_failure(work,keep_suffixes=('.log','.stderr','.stdout','.js
     return removed,retained
 
 
-def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None):
+def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None):
     """Prune the failed run's work directory (unless keep_work) and
     record the failure in run.json. Never raises."""
     try:
@@ -167,12 +229,12 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None)
             outputs_present=[]
             for path in sorted(Path(out).rglob('*')):
                 rel=path.relative_to(out)
-                if path.is_file() and rel.parts[0]!='work' and path.name!='run.json':
+                if not path.is_symlink() and path.is_file() and rel.parts[0]!='work' and path.name!='run.json':
                     outputs_present.append({'path':rel.as_posix(),
                         'bytes':path.stat().st_size})
         except OSError:
             outputs_present='unknown'
-        record={'status':'cancelled' if (feedback is not None and feedback.isCanceled()) else 'failed',
+        record={'status':'cancelled' if (feedback is not None and feedback.isCanceled() and not isinstance(exc,NoDataCollisionError)) else 'failed',
             'error':str(exc),'merge_priority':config.get('merge_priority','last'),
             'work_dir':str(work),'work_retained':retained_mode,
             'work_removed_bytes':removed,'work_retained_bytes':retained,
@@ -182,6 +244,8 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None)
         # record does not depend on parsing the message text.
         detail=getattr(exc,'detail',None)
         if detail is not None:record['failure_detail']=detail
+        if cleanup is not None:
+            record['safe_stop_cleanup']=cleanup
         try:record['provenance']=build_failure_provenance(config,out,inputs,gdal,osr)
         except Exception:pass  # nosec B110: 来歴の失敗で失敗記録そのものを損なわない（ベストエフォート）
         (Path(out)/'run.json').write_text(json.dumps(finalize_run_record(record),ensure_ascii=False,indent=2),encoding='utf-8')
@@ -362,7 +426,7 @@ def _report_year(report):
     return years[0] if years and len(set(years))==1 else None
 
 
-def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None):
+def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None,owned=None):
     """Normalize each top-level source independently so provenance survives overlap selection."""
     metadata=load_priority_metadata(c.get('priority_metadata',''))
     meta_rows=_metadata_lookup(metadata,c['inputs'])
@@ -385,6 +449,7 @@ def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None):
         rasters=[];group_notes=[]
         for path in prepared['inputs']:
             counter+=1;dest=source_dir/f'dem_{counter:05d}.tif'
+            if owned is not None:owned['files'].add(dest)
             rasters.append(materialize_geotiff(path,dest,gdal,output_nodata_of(c),group_notes))
         if group_notes:report.setdefault('nodata_value_collisions',[]).extend(group_notes)
         auto_year=_report_year(report)
@@ -407,10 +472,11 @@ def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None):
     return groups, dropped
 
 
-def _merge_auto(c,groups,out,gdal,osr,feedback=None):
+def _merge_auto(c,groups,out,gdal,osr,feedback=None,owned=None):
     cell=float(c['cell_size']);all_vrts=[g['vrt'] for g in groups]
     zone=_zone_from_dataset(all_vrts[0],gdal,osr);bounds=_union_bounds(all_vrts,gdal)
     sheet_dir=out/'02_merged_sheets';sheet_dir.mkdir()
+    if owned is not None:owned['dirs'][sheet_dir]=_identity(sheet_dir)
     width_m,height_m=dimensions(2500);width=int(round(width_m/cell));height=int(round(height_m/cell))
     if abs(width*cell-width_m)>1e-6 or abs(height*cell-height_m)>1e-6:
         raise ValueError('Automatic sheet priority requires cell size to divide 2000 m and 1500 m exactly')
@@ -427,6 +493,7 @@ def _merge_auto(c,groups,out,gdal,osr,feedback=None):
         scored.sort()
         ordered=[groups[i]['vrt'] for _,i,_ in scored]  # low -> high; GDAL VRT last valid pixel wins
         dest=sheet_dir/f'{sheet.code}.tif'
+        if owned is not None:owned['files'].add(dest)
         merge_geotiffs(ordered,dest,gdal,False,(sheet.west,sheet.south,sheet.east,sheet.north),width,height,output_nodata_of(c))
         written.append(str(dest))
         ranking=[]
@@ -439,6 +506,7 @@ def _merge_auto(c,groups,out,gdal,osr,feedback=None):
             feedback.pushInfo(f'Priority sheet {sheet.code}: {Path(ranking[0]["source"]).name}')
             feedback.setProgress(min(65,10+55*number/max(1,len(candidates))))
     if not written:raise ValueError('Automatic priority produced no nonempty map sheets（自動優先順位の結果、対象範囲に重なる図郭が1件もありませんでした。入力DEMの範囲と座標系が対象地域に合っているか、優先順位メタデータの対象範囲を確認してください）')
+    if owned is not None:owned['files'].add(out/'02_merged_dem.tif')
     merged=merge_geotiffs(written,out/'02_merged_dem.tif',gdal,False,output_nodata=output_nodata_of(c))
     return merged,dict(mode='automatic',plane_zone=zone,sheet_level=2500,
         criteria=['survey_year_desc','accuracy_m_asc','ground_density_desc','sheet_coverage_desc'],
@@ -560,15 +628,16 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             +'（対象CRSが解釈できません。有効なCRS（例：EPSG:6677）を指定してください）') from exc
     out=Path(output_dir);out.mkdir(parents=True,exist_ok=False)
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
+    owned={'dirs':{out:_identity(out),source_dir:_identity(source_dir)},'files':set()}
     c['inputs']=discover(c['inputs'],'',c,feedback)
     mat_notes=[]
     try:
         mode=config.get('merge_priority','last')
         if mode=='auto':
             work.mkdir(parents=True,exist_ok=False)
-            groups,dropped=_prepare_source_groups(c,work,source_dir,gdal,osr,feedback)
+            groups,dropped=_prepare_source_groups(c,work,source_dir,gdal,osr,feedback,owned)
             materialized=[p for g in groups for p in g['rasters']]
-            merged,priority_report=_merge_auto(c,groups,out,gdal,osr,feedback)
+            merged,priority_report=_merge_auto(c,groups,out,gdal,osr,feedback,owned)
             report={'mode':'per_source','sources':[g['input_report'] for g in groups]+dropped}
         else:
             prepared,report=prepare_inputs(c,work,gdal,osr,feedback)
@@ -576,6 +645,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             for i,path in enumerate(prepared['inputs'],1):
                 if feedback is not None and feedback.isCanceled():raise RuntimeError('Cancelled（処理がキャンセルされました。途中まで生成された出力ファイルは不完全なため、使用しないでください）')
                 dest=source_dir/f'dem_{i:05d}.tif'
+                owned['files'].add(dest)
                 try:
                     materialized.append(materialize_geotiff(path,dest,gdal,out_nd,mat_notes))
                 except NoDataCollisionError:
@@ -585,6 +655,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
                 except Exception as exc:
                     raise ValueError(_invalid_raster_reason(path,exc)) from exc
                 if feedback is not None:feedback.setProgress(min(55,5+50*i/max(1,len(prepared['inputs']))))
+            owned['files'].add(out/'02_merged_dem.tif')
             merged=merge_geotiffs(materialized,out/'02_merged_dem.tif',gdal,first_wins=(mode=='first'),output_nodata=out_nd)
             priority_report={'mode':mode}
         # An output with no valid cells at all (e.g. a 5x5 m input
@@ -624,7 +695,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             (feedback.isCanceled if feedback is not None else None))
         if manifest['provenance']['status']=='incomplete':output_warnings.append('provenance_incomplete')
     except BaseException as exc:
-        _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr)
+        cleanup=_cleanup_safe_stop(out,owned) if isinstance(exc,NoDataCollisionError) else None
+        _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr,cleanup)
         raise
     (out/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
     if not config.get('keep_work',False):shutil.rmtree(work,ignore_errors=True)
