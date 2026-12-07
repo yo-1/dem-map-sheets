@@ -30,11 +30,11 @@ def _product_identity(path):
 
 
 def _owned_directory(path,owned):
-    if _identity(path)!=owned['dirs'][path]:return False
-    marker=path/owned['marker_name']
     try:
+        if _identity(path)!=owned['dirs'][path]:return False
+        marker=path/owned['marker_name']
         return marker.read_text(encoding='ascii')==owned['token'] and not marker.is_symlink()
-    except (OSError,UnicodeError):return False
+    except (OSError,ValueError,UnicodeError,KeyError):return False
 
 
 def _mark_directory(path,owned):
@@ -44,9 +44,10 @@ def _mark_directory(path,owned):
 
 def _remove_owned_markers(owned):
     for directory in owned['dirs']:
-        if _owned_directory(directory,owned):
-            try:(directory/owned['marker_name']).unlink()
-            except OSError:pass
+        try:
+            if _owned_directory(directory,owned):
+                (directory/owned['marker_name']).unlink()
+        except (OSError,ValueError):pass
 
 
 def _remove_verified_product(path,expected):
@@ -61,8 +62,9 @@ def _remove_verified_product(path,expected):
             except OSError:pass
             raise OSError('generated file was replaced; retained at '+str(quarantine.name if quarantine.exists() else path.name))
         quarantine.unlink()
-    except BaseException:
-        # A lock or a failed comparison leaves a discoverable residual.
+    except OSError as exc:
+        # Report the actual surviving name after a failed quarantine unlink.
+        exc.residual_path=quarantine if os.path.lexists(quarantine) else path
         raise
 
 
@@ -101,7 +103,7 @@ def _cleanup_safe_stop(out,owned):
                     _remove_verified_product(path,owned['files'][path])
                     result['removed'].append(path.relative_to(out).as_posix())
                 except OSError as exc:
-                    result['remaining'].append({'path':path.relative_to(out).as_posix(),'reason':str(exc)})
+                    result['remaining'].append({'path':getattr(exc,'residual_path',path).relative_to(out).as_posix(),'reason':str(exc)})
         except (OSError,ValueError) as exc:
             result['remaining'].append({'path':rel,'reason':str(exc)})
     merged=out/'02_merged_dem.tif'
@@ -111,7 +113,7 @@ def _cleanup_safe_stop(out,owned):
                 raise OSError('generated file was replaced')
             _remove_verified_product(merged,owned['files'][merged]);result['removed'].append(merged.name)
         except FileNotFoundError:pass
-        except OSError as exc:result['remaining'].append({'path':merged.name,'reason':str(exc)})
+        except OSError as exc:result['remaining'].append({'path':getattr(exc,'residual_path',merged).relative_to(out).as_posix(),'reason':str(exc)})
     if result['remaining']:result['status']='failed'
     elif not result['removed']:result['status']='empty'
     return result
@@ -654,6 +656,7 @@ def _run_scoped(config,output_dir,gdal,osr,feedback=None):
 
 
 def _run(config,output_dir,gdal,osr,feedback=None):
+    caller_config=config
     # Whether the grid coordinate reference was chosen by the caller
     # or left to the default must be judged on the raw config, before
     # DEFAULTS fills the key in.
@@ -683,6 +686,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
     owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
     _mark_directory(out,owned);_mark_directory(source_dir,owned)
+    caller_config['_result_dir_identity']=owned['dirs'][out]
     c['inputs']=discover(c['inputs'],'',c,feedback)
     mat_notes=[]
     try:
@@ -750,10 +754,17 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             (feedback.isCanceled if feedback is not None else None))
         if manifest['provenance']['status']=='incomplete':output_warnings.append('provenance_incomplete')
     except BaseException as exc:
-        cleanup=_cleanup_safe_stop(out,owned) if isinstance(exc,NoDataCollisionError) else None
-        if not isinstance(exc,NoDataCollisionError):_remove_owned_markers(owned)
-        _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr,cleanup,owned if isinstance(exc,NoDataCollisionError) else None)
-        _remove_owned_markers(owned)
+        safety=isinstance(exc,NoDataCollisionError)
+        try:
+            cleanup=_cleanup_safe_stop(out,owned) if safety else None
+            if not safety:_remove_owned_markers(owned)
+            _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr,cleanup,owned if safety else None)
+        except BaseException as record_exc:
+            print(f'安全停止の後処理に失敗しました: {record_exc}',file=sys.stderr)
+        finally:
+            try:_remove_owned_markers(owned)
+            except BaseException as marker_exc:
+                print(f'所有マーカーの後処理に失敗しました: {marker_exc}',file=sys.stderr)
         raise
     _remove_owned_markers(owned)
     (out/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')

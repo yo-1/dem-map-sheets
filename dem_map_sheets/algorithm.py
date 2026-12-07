@@ -110,7 +110,7 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):
         from osgeo import gdal, osr
         from .engine.input_sources import explicit_file_parameter
-        from .engine.dem_pipeline import run
+        from .engine.dem_pipeline import run, _identity
         from .engine.terrainrgb import write_terrainrgb_xyz
         from .engine.run_record import finalize_run_record
         from .engine.provenance import add_output_file
@@ -171,8 +171,10 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         try:c['qgis_version']=Qgis.version()
         except Exception:pass  # nosec B110: 版取得はベストエフォート。失敗時はキー省略が仕様
         feedback.pushInfo(f'DEM Map Sheets v{VERSION}: 入力変換を開始します。')
+        result_identity=None
         try:
             manifest=run(c,result_dir,gdal,osr,feedback)
+            result_identity=_identity(result_dir)
             xyz=''
             if self.parameterAsBool(parameters,'TERRAINRGB',context):
                 xyz=str(result_dir/'03_terrainrgb_xyz')
@@ -193,7 +195,11 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             # exception (M-1b): a corrupt run.json or an unwritable
             # result directory falls back silently.
             try:
-                result_dir.mkdir(parents=True,exist_ok=True)
+                # Engine failures own their own record. A path created or
+                # replaced after the call is never safe for a GUI-layer write.
+                trusted_identity=result_identity or c.get('_result_dir_identity')
+                if trusted_identity is None or _identity(result_dir)!=trusted_identity:
+                    raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
                 record=result_dir/'run.json'
                 try:
                     failed=json.loads(record.read_text(encoding='utf-8')) if record.exists() else {'merge_priority':c['merge_priority']}

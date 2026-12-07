@@ -128,7 +128,8 @@ class SafeStopCleanupTests(unittest.TestCase):
             with mock.patch.object(Path,'unlink',blocked):
                 result=dp._cleanup_safe_stop(out,owned)
             self.assertEqual(result['status'],'failed')
-            self.assertEqual(result['remaining'][0]['path'],'01_source_dem/dem_00001.tif')
+            self.assertTrue(result['remaining'][0]['path'].startswith('01_source_dem/.safe_stop_'))
+            self.assertTrue((out/result['remaining'][0]['path']).exists())
             work=out/'work';work.mkdir()
             exc=NoDataCollisionError('original collision')
             exc.detail={'role':'input_declared'}
@@ -149,6 +150,31 @@ class SafeStopCleanupTests(unittest.TestCase):
             dp._record_failure(out,out/'work',{},exc,Feedback(),cleanup=result,owned=owned)
             self.assertFalse((out/'run.json').exists())
             self.assertEqual((out/'work'/'diagnostic.txt').read_text(),'external')
+
+    def test_disappeared_or_linked_source_preserves_original_collision(self):
+        cfg={'input_type':'raster','inputs':['unused.tif'],'target_crs':'EPSG:6677',
+             'cell_size':1,'merge_priority':'first','keep_work':True}
+        for mode in ('missing','link'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as root:
+                out=Path(root)/'out';external=Path(root)/'external';external.mkdir()
+                (Path(root)/'unused.tif').write_bytes(b'fixture')
+                cfg['inputs']=[str(Path(root)/'unused.tif')]
+                exc=NoDataCollisionError('original collision')
+                exc.detail={'role':'input_mask'}
+                def collision(*args):
+                    source=out/'01_source_dem'
+                    (source/'.dem_run_owner').unlink()
+                    source.rmdir()
+                    if mode=='link':source.symlink_to(external,target_is_directory=True)
+                    raise exc
+                with mock.patch.object(dp,'prepare_inputs',side_effect=collision):
+                    with self.assertRaises(NoDataCollisionError) as caught:
+                        dp.run(cfg.copy(),out,gdal,osr,ActiveFeedback())
+                self.assertIs(caught.exception,exc)
+                record=json.loads((out/'run.json').read_text())
+                self.assertEqual(record['failure_detail']['role'],'input_mask')
+                self.assertEqual(record['safe_stop_cleanup']['status'],'failed')
+                self.assertFalse((external/'run.json').exists())
 
     def test_reused_inode_metadata_does_not_authorize_deletion(self):
         with tempfile.TemporaryDirectory() as root:

@@ -113,6 +113,7 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
         def fake_run(config, output_dir, gdal, osr, feedback=None):
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
+            config['_result_dir_identity']=pipeline._identity(out)
             (out / 'run.json').write_text('{{{ not json', encoding='utf-8')
             raise RuntimeError('original failure')
 
@@ -134,6 +135,7 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
         def fake_run(config, output_dir, gdal, osr, feedback=None):
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
+            config['_result_dir_identity']=pipeline._identity(out)
             (out / 'run.json').write_text(json.dumps({
                 'status': 'failed', 'error': 'first',
                 'work_dir': '/somewhere/work',
@@ -154,6 +156,28 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
             self.assertEqual(record['work_retained'], 'diagnostics_only')
             self.assertEqual(record['work_dir'], '/somewhere/work')
             self.assertEqual(record['custom_key'], 'keep-me')
+
+    def test_replaced_root_does_not_write_to_external_directory(self):
+        import dem_map_sheets.engine.dem_pipeline as pipeline
+
+        def fake_run(config, output_dir, gdal, osr, feedback=None):
+            out=Path(output_dir)
+            out.mkdir()
+            config['_result_dir_identity']=pipeline._identity(out)
+            out.rename(out.with_name('original'))
+            out.mkdir()
+            (out/'external.txt').write_text('keep')
+            raise RuntimeError('original failure')
+
+        with tempfile.TemporaryDirectory() as td:
+            parent=Path(td)/'out';parent.mkdir()
+            algo,params=_algorithm_and_params(parent,['unused.csv'])
+            with mock.patch.object(pipeline,'run',fake_run):
+                exc=self._run_expecting_failure(algo,params)
+            self.assertEqual(str(exc),'original failure')
+            external=next(p for p in parent.iterdir() if p.name.startswith('demmap_') and not p.name.endswith('original'))
+            self.assertFalse((external/'run.json').exists())
+            self.assertEqual((external/'external.txt').read_text(),'keep')
 
 
 if __name__ == '__main__':
