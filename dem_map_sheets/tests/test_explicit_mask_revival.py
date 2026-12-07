@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -123,6 +124,18 @@ class ExplicitMaskRevival(unittest.TestCase):
         # Existing no-definition behavior is outside the new detector.
         with self.assertRaises(ValueError):
             self.execute([absent],expect_stop=False)
+
+    def test_unverifiable_mask_stops_even_when_skip_is_enabled(self):
+        path=self.source('unverifiable')
+        for normalize in (True,False):
+            with self.subTest(normalize=normalize):
+                with patch('dem_map_sheets.engine.input_sources._scan_explicit_mask_revival',
+                           side_effect=RuntimeError('probe failure')):
+                    record=self.execute([path],normalize_rasters=normalize,
+                                        skip_invalid_rasters=True)
+                self.assertEqual(record['failure_detail'][0]['role'],'input_mask_revival')
+                self.assertEqual(record['failure_detail'][0]['count_kind'],
+                                 'undetermined_input_risk_cells')
 
 
 if __name__=='__main__':unittest.main()

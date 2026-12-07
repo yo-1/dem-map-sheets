@@ -494,6 +494,21 @@ def _scan_explicit_mask_revival(band, declared, gdal, geotransform=None):
     return count,detail
 
 
+def _mask_revival_unknown(source, stage, declared, gdal, cause):
+    """A failed comparison cannot authorize successful output or source skipping."""
+    entry={'source':str(source),'stage':stage,'role':'input_mask_revival',
+           'effective_source_nodata':float(declared) if declared is not None else None,
+           'gdal_version':gdal.VersionInfo('--version'),
+           'count_kind':'undetermined_input_risk_cells','count':None,
+           'reason':str(cause)}
+    error=NoDataCollisionError(
+        f'入力「{source}」の明示マスクとGDAL数値NoData判定を照合できません。'
+        f'安全を確認できないため処理を停止しました。原因: {cause} '
+        '(Could not verify the explicit input mask against numeric GDAL NoData; processing stopped.)')
+    error.detail=[entry]
+    return error
+
+
 def _scan_source_band(band, declared_nodata, output_nodata, geotransform=None, detail=None,
                       mask_band=None, input_detail=None, mask_from_nodata=True, scan_override_window=False):
     """One blockwise pass over a source band before warping.
@@ -618,8 +633,11 @@ def normalize(path, dest, c, gdal, osr, feedback=None, override_nodata=True, not
             mask_from_nodata=(mask_flags==gdal.GMF_NODATA)
     scan_override_window=(override_nodata and c['source_nodata'] is not None and
                           declared!=band_nodata)
-    revival_count,revival_detail=_scan_explicit_mask_revival(
-        band,declared,gdal,src.GetGeoTransform())
+    try:
+        revival_count,revival_detail=_scan_explicit_mask_revival(
+            band,declared,gdal,src.GetGeoTransform())
+    except Exception as exc:
+        raise _mask_revival_unknown(path,'normalize',declared,gdal,exc) from exc
     scan_detail={};input_detail={}
     nonfinite,collisions,input_collisions=_scan_source_band(
         band,declared,out_nd,src.GetGeoTransform(),scan_detail,mask_band,input_detail,
@@ -972,13 +990,18 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                         band=ds.GetRasterBand(1)
                         declared=(c['source_nodata'] if c['source_nodata'] is not None
                                   else band.GetNoDataValue())
-                        count,detail=_scan_explicit_mask_revival(
-                            band,declared,gdal,ds.GetGeoTransform())
+                        try:
+                            count,detail=_scan_explicit_mask_revival(
+                                band,declared,gdal,ds.GetGeoTransform())
+                        except Exception as exc:
+                            raise _mask_revival_unknown(path,'passthrough',declared,gdal,exc) from exc
                         if count:
                             revivals.append(mask_revival_entry(
                                 path,'passthrough',declared,band.GetNoDataValue(),
                                 'override' if c['source_nodata'] is not None else 'band',
                                 count,detail,gdal))
+            except NoDataCollisionError:
+                raise
             except Exception as exc:
                 error=exc
             finally:
@@ -1140,6 +1163,8 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                     if c['input_type']=='raster':
                         try:
                             aligned=normalize(raw,work/f'aligned_{ordinal:06d}.tif',c,gdal,osr,feedback,True,notes)
+                        except NoDataCollisionError:
+                            raise
                         except (ValueError, RuntimeError) as exc:
                             reason=(f'入力ラスターを読み込めません: {path}。ファイルが破損していないか、TIFF等の対応形式か、'
                                     f'単一バンドの標高データかを確認してください。GDAL詳細: {exc}')
