@@ -444,6 +444,56 @@ def input_mask_collision_entry(source, stage, declared_nodata, count, detail,
             'value':(sorted(detail.get('values',()))[0] if detail.get('values') else float(declared_nodata))}
 
 
+def mask_revival_entry(source, stage, declared_nodata, band_nodata, origin, count, detail, gdal):
+    """Explicitly masked-out cells whose values are numerically valid to GDAL.
+
+    The count is a potential input risk, not a count of cells actually
+    restored to the deliverable (priority selection can hide them).
+    """
+    return {'source':str(source),'stage':stage,'role':'input_mask_revival',
+            'effective_source_nodata':float(declared_nodata),
+            'effective_source_nodata_origin':origin,
+            'band_declared_nodata':float(band_nodata) if band_nodata is not None else None,
+            'gdal_version':gdal.VersionInfo('--version'),
+            'count_kind':'potential_input_risk_cells','count':int(count),
+            'nodata_collision_cells':int(count),
+            'values':sorted(detail.get('values',())), 'positions':detail.get('positions',[])}
+
+
+def _scan_explicit_mask_revival(band, declared, gdal, geotransform=None):
+    """Compare the explicit mask to GDAL's numeric NoData mask blockwise.
+
+    A MEM band of the source data type delegates the equality/tolerance
+    decision to the running GDAL version, including Float32 rounding.
+    """
+    flags=band.GetMaskFlags()
+    if declared is None or not math.isfinite(declared) or not (flags & gdal.GMF_PER_DATASET):
+        return 0,{}
+    mask_band=band.GetMaskBand()
+    height=min(512,band.YSize)
+    probe=gdal.GetDriverByName('MEM').Create('',band.XSize,height,1,band.DataType)
+    if probe is None:raise RuntimeError('Cannot create GDAL NoData mask probe')
+    numeric=probe.GetRasterBand(1)
+    numeric.SetNoDataValue(float(declared))
+    detail={};count=0
+    for y in range(0,band.YSize,512):
+        rows=min(512,band.YSize-y)
+        block=band.ReadAsArray(0,y,band.XSize,rows)
+        explicit=mask_band.ReadAsArray(0,y,band.XSize,rows)
+        if block is None or explicit is None:
+            raise RuntimeError('Raster or explicit mask read failed during NoData scan')
+        if numeric.WriteArray(block,0,0)!=0:
+            raise RuntimeError('GDAL NoData mask probe write failed')
+        numeric.FlushCache()
+        valid=numeric.GetMaskBand().ReadAsArray(0,0,band.XSize,rows)
+        if valid is None:raise RuntimeError('GDAL NoData mask probe read failed')
+        hits=(explicit==0)&(valid!=0)&np.isfinite(block)
+        n=int(hits.sum());count+=n
+        if n:add_collision_detail(detail,hits,y,block,geotransform)
+    numeric=None;probe=None
+    return count,detail
+
+
 def _scan_source_band(band, declared_nodata, output_nodata, geotransform=None, detail=None,
                       mask_band=None, input_detail=None, mask_from_nodata=True, scan_override_window=False):
     """One blockwise pass over a source band before warping.
@@ -470,14 +520,18 @@ def _scan_source_band(band, declared_nodata, output_nodata, geotransform=None, d
         if block is None:raise RuntimeError('Raster read failed during NoData scan')
         finite=np.isfinite(block)
         nonfinite+=int((~finite).sum())
+        mask=None
+        if mask_band is not None:
+            mask=mask_band.ReadAsArray(0,y,band.XSize,min(512,band.YSize-y))
+            if mask is None:raise RuntimeError('Raster mask read failed during NoData scan')
         hits=collision_cells(block,finite,declared_nodata,output_nodata)
+        if mask is not None and not mask_from_nodata:
+            # Explicitly invalid pixels cannot also be valid elevations
+            # colliding with the output NoData value.
+            hits=hits&(mask!=0)
         n=int(hits.sum());collisions+=n
         if n and detail is not None:add_collision_detail(detail,hits,y,block,geotransform)
         if mask_band is not None or scan_override_window:
-            mask=None
-            if mask_band is not None:
-                mask=mask_band.ReadAsArray(0,y,band.XSize,min(512,band.YSize-y))
-            if mask_band is not None and mask is None:raise RuntimeError('Raster mask read failed during NoData scan')
             # A NoData-derived mask marks near-declaration cells invalid (0).
             # An explicit mask can mark the same cells valid (255), yet GDAL
             # Warp still treats them as source NoData. Guard both cases.
@@ -552,16 +606,20 @@ def normalize(path, dest, c, gdal, osr, feedback=None, override_nodata=True, not
         declared=band_nodata
     mask_band=None
     mask_from_nodata=True
-    if band_nodata is not None and math.isfinite(band_nodata) and declared==band_nodata:
+    mask_flags=band.GetMaskFlags()
+    if mask_flags&gdal.GMF_PER_DATASET:
+        mask_band=band.GetMaskBand();mask_from_nodata=False
+    elif band_nodata is not None and math.isfinite(band_nodata) and declared==band_nodata:
         # The warp uses the band's own NoData declaration. Inspect both
         # NoData-derived and explicit per-dataset masks; a valid explicit
         # mask does not guarantee Warp preserves near-declaration values.
-        mask_flags=band.GetMaskFlags()
-        if mask_flags==gdal.GMF_NODATA or (mask_flags&gdal.GMF_PER_DATASET):
+        if mask_flags==gdal.GMF_NODATA:
             mask_band=band.GetMaskBand()
             mask_from_nodata=(mask_flags==gdal.GMF_NODATA)
     scan_override_window=(override_nodata and c['source_nodata'] is not None and
                           declared!=band_nodata)
+    revival_count,revival_detail=_scan_explicit_mask_revival(
+        band,declared,gdal,src.GetGeoTransform())
     scan_detail={};input_detail={}
     nonfinite,collisions,input_collisions=_scan_source_band(
         band,declared,out_nd,src.GetGeoTransform(),scan_detail,mask_band,input_detail,
@@ -596,6 +654,10 @@ def normalize(path, dest, c, gdal, osr, feedback=None, override_nodata=True, not
         entry.update(input_mask_collision_entry(path,'normalize',declared,input_collisions,input_detail,
                                                origin,band_nodata))
         notes.append(entry)
+    if notes is not None and revival_count:
+        origin='override' if override_nodata and c['source_nodata'] is not None else 'band'
+        notes.append(mask_revival_entry(path,'normalize',declared,band_nodata,origin,
+                                        revival_count,revival_detail,gdal))
     cancelled(feedback)
     return str(dest)
 
@@ -819,6 +881,22 @@ def input_mask_collision_error(source, declared_nodata, cells, entries=None):
     return error
 
 
+def mask_revival_error(first, entries):
+    """Report input-side risk even when an output or another DEM hides it."""
+    positions=first.get('positions',[])
+    where=', '.join(f"({p['row']},{p['col']})" for p in positions[:3])
+    error=NoDataCollisionError(
+        f"入力「{first['source']}」の明示マスクで無効（mask=0）とされたセルのうち、"
+        f"GDALの数値NoData判定では有効なセルが {first['count']} 件あります。"
+        f"位置例: {where}。元データのマスクとNoData定義を確認してください。"
+        "出力で実際に復活した件数ではなく潜在的リスク件数です。処理を停止しました。 "
+        f"(Explicit mask=0 cells numerically valid under GDAL NoData: {first['count']} "
+        f"potential input risk cell(s) in {first['source']}; GDAL {first['gdal_version']}. "
+        "Processing stopped; this does not claim actual output revival.)")
+    error.detail=[dict(e) for e in entries]
+    return error
+
+
 def point_nodata_collision_error(hits):
     """The bilingual stop for point inputs whose elevation equals a value that
     cannot be a point elevation: the output NoData value (interpolation would
@@ -871,7 +949,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
         # or record and skip when skip_invalid_rasters is set.
         report={'mode':'raster_passthrough','ignored':[],
                 'skip_invalid_rasters':bool(c.get('skip_invalid_rasters',False))}
-        kept=[]
+        kept=[];revivals=[]
         for path in c['inputs']:
             cancelled(feedback)
             ds=None;error=None
@@ -890,6 +968,17 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                         if ds.GetRasterBand(band_index).Checksum()==-1:
                             error=ValueError('GDAL could not read the raster data (checksum failed)')
                             break
+                    if error is None and ds.RasterCount==1:
+                        band=ds.GetRasterBand(1)
+                        declared=(c['source_nodata'] if c['source_nodata'] is not None
+                                  else band.GetNoDataValue())
+                        count,detail=_scan_explicit_mask_revival(
+                            band,declared,gdal,ds.GetGeoTransform())
+                        if count:
+                            revivals.append(mask_revival_entry(
+                                path,'passthrough',declared,band.GetNoDataValue(),
+                                'override' if c['source_nodata'] is not None else 'band',
+                                count,detail,gdal))
             except Exception as exc:
                 error=exc
             finally:
@@ -906,6 +995,9 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
         if not kept:
             raise NoUsableInputError('使用可能なDEMが見つかりません（No usable DEMs found）: '
                 f"{len(report['ignored'])} input(s) could not be opened")
+        if revivals:
+            report['nodata_value_collisions']=revivals
+            raise mask_revival_error(revivals[0],revivals)
         return {**c,'inputs':kept}, report
     if c['input_type']=='forest' and c['forest_grid_cell']!='auto':
         # Configuration, not input data: an invalid configured cell
@@ -1119,6 +1211,8 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
             other=[e for e in collisions if (e.get('role') or 'output')!=first_role]
             if first_role=='input_declared':
                 error=input_mask_collision_error(first['source'],first['declared_nodata'],first_count,entries)
+            elif first_role=='input_mask_revival':
+                error=mask_revival_error(first,entries)
             else:
                 error=nodata_collision_error(first['source'],output_nodata_of(c),first_count,entries)
             if len(collisions)>1:
@@ -1130,12 +1224,17 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                             '（見出しの件数は先頭の入力ファイル分のみ）。')
                 if other:
                     other_total=sum(e['nodata_collision_cells'] for e in other)
-                    if first_role=='input_declared':
-                        extra+=f' なお、出力NoData値との衝突も {other_total} 件あります（詳細は同じ failure_detail）。'
-                    else:
+                    by_role={role:sum(e['nodata_collision_cells'] for e in other if e.get('role')==role)
+                             for role in ('output','input_declared','input_mask_revival')}
+                    if by_role['output']:
+                        extra+=f" なお、出力NoData値との衝突も {by_role['output']} 件あります（詳細は同じ failure_detail）。"
+                    if by_role['input_declared']:
                         label=('入力NoData（source_nodata上書きを含む）' if any(
-                            e.get('effective_source_nodata_origin')=='override' for e in other) else '入力の宣言NoData')
-                        extra+=f' なお、{label}近傍の衝突も {other_total} 件あります（詳細は同じ failure_detail）。'
+                            e.get('role')=='input_declared' and e.get('effective_source_nodata_origin')=='override'
+                            for e in other) else '入力の宣言NoData')
+                        extra+=f" なお、{label}近傍の衝突も {by_role['input_declared']} 件あります（詳細は同じ failure_detail）。"
+                    if by_role['input_mask_revival']:
+                        extra+=f" なお、明示マスク無効セルの復活リスクも {by_role['input_mask_revival']} 件あります（詳細は同じ failure_detail）。"
                 error=NoDataCollisionError(str(error)+extra)
                 error.detail=detail
             raise error
