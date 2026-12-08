@@ -12,6 +12,13 @@ This runbook applies to DEM Map Sheets tests. It does not modify the product's D
 | Separate process with QGIS Python bindings | The shared fixture owns a newly created `QgsApplication` | Full suite only after verifying QGIS/Processing/GDAL are importable |
 | Already-running QGIS Desktop / Dev Probe | Reuse `QgsApplication.instance()`; never initialize or exit it | Individual test module or focused test only |
 
+An existing application is borrowed only when it is a QgsApplication
+and a live QWidget is available from qgis.utils.iface.mainWindow().
+Keep external standalone hosts and Qt-only sessions in separate processes.
+A registry check for demmapsheets:create applies to the two Desktop
+validation entry points. The common fixture does not configure Processing
+or require any particular provider registration.
+
 ## Commands and reporting
 
 In a separate process with the correct QGIS environment, run from the repository root. Set `PYTHONPATH` to the **parent directory of the `dem_map_sheets` package** (for an installed QGIS plugin, this is the `plugins` directory). On Windows, use the matching QGIS environment launcher (`python-qgis-ltr.bat`) rather than an unrelated Python interpreter. `tests` has no `__init__.py`: do **not** use `discover(..., top_level_dir='.')`; use `-s dem_map_sheets/tests` as below:

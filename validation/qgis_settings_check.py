@@ -45,7 +45,7 @@ def check_settings():
     try:
         require(VERSION == '0.2.1', '対象版をインストールしてQGISを再起動してください: ' + VERSION)
         algorithm = QgsApplication.processingRegistry().createAlgorithmById('demmapsheets:create')
-        require(algorithm is not None, 'DEM Map Sheetsを有効にしてください。')
+        require(algorithm is not None, 'DEM Map Sheets の Processing アルゴリズム demmapsheets:create が登録されていません。')
         dialog = SettingsDialog(algorithm)
         dialog.show()
         QApplication.processEvents()
