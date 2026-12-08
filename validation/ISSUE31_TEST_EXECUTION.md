@@ -29,7 +29,9 @@ Record: execution location (Desktop or separate process), full command, QGIS/GDA
 
 ## Known limitations
 
-- The AST guard checks direct and qualified `QgsApplication(...)`, `initQgis()`, and `exitQgis()` calls in test modules and helper modules. Indirect and aliased calls are not necessarily detected.
+- The AST guard scans Python files under `dem_map_sheets/tests/` and `validation/`. It checks direct and qualified `QgsApplication(...)`, `initQgis()`, and `exitQgis()` calls, plus unambiguous constructor aliases imported from `qgis.core`. The only exempt file is `dem_map_sheets/tests/qgis_test_runtime.py`. Both push and pull request CI path filters include `validation/`.
+- The alias check is conservative with conflicting bindings. Dynamic imports, indirect wrappers, and runtime resolution are outside the static check.
+- Run `validation/qgis_processing_check.py` and `validation/qgis_settings_check.py` inside an already-running QGIS Desktop with the DEM Map Sheets plugin enabled and `demmapsheets:create` registered.
 - The shared fixture was independently tested at code commit `b7e742755dd16a1dc6234dfaed52a792ed39c957` on Windows 11 / QGIS 3.44.15 Desktop and standalone, with repeated focused tests passing. Evidence: https://drive.google.com/file/d/16XrqHvhAFN1Dujkj_OpS_ZrnF_6LSzyt/view . This does not establish compatibility with all other QGIS versions.
 - If `qgis.core` imports but Processing is unavailable, the focused test may error; do not reclassify it as a pass.
 - A previously observed Desktop unresponsiveness after a later test-group reload has no established cause. It did not recur in the focused Windows validation; never run the entire suite inside Desktop.
