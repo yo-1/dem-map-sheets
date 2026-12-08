@@ -9,15 +9,12 @@ about 4 float32 steps), so normalize's Warp VRT rewrites them to the
 output NoData (-32768 in the report) and the run completed with no
 warning, no collision record and four elevations silently missing.
 
-The output-side window check cannot see this case: the values are near
-the INPUT declaration, not the output value. The fix reads the input's
-own GDAL mask before warping - but only when that mask is derived
-solely from the declared NoData (GMF_NODATA). An explicit mask band, an
-alpha band or an external .msk also produces mask-0 cells for reasons
-that are the file's own explicit declaration, so those inputs are
-outside the check by design and must NOT be stopped (documented
-limitation). NaN cells are the non-finite path, never this check.
-Cells exactly equal to the declared NoData are the file's own holes.
+The output-side window cannot detect values near the input NoData
+declaration. The input guard uses the numeric NoData mask or the
+valid cells of an explicit mask to detect that loss. The separate
+Issue #42 guard detects the reverse case, where a mask-0 value is
+numerically valid and could reappear. Exact declared NoData cells
+remain holes, and non-finite cells follow their existing path.
 """
 import json
 import sys
@@ -144,20 +141,22 @@ class ReproductionTests(InputMaskNoDataCase):
 
 
 class FalsePositiveGuardTests(InputMaskNoDataCase):
-    def test_explicit_mask_band_is_not_flagged(self):
-        """An internal mask band masking a plain valid value is the file's
-        own explicit declaration: outside this check, the run completes."""
-        path = self.tif([100.0, 200.0], nodata=-9999.0)
-        ds = gdal.Open(str(path), gdal.GA_Update)
-        band = ds.GetRasterBand(1)
-        band.CreateMaskBand(0)
-        mask = np.full((20, 20), 255, dtype='uint8')
-        mask[5, 2] = 0  # mask out the 100.0 cell explicitly
-        band.GetMaskBand().WriteArray(mask)
-        ds.FlushCache()
-        ds = None
+    def test_explicit_band_mask_agreeing_with_nodata_preserves_hole(self):
+        path = self.tif([-9999.0, 200.0], nodata=-9999.0)
+        with gdal.config_option('GDAL_TIFF_INTERNAL_MASK', 'NO'):
+            ds = gdal.Open(str(path), gdal.GA_Update)
+            band = ds.GetRasterBand(1)
+            band.CreateMaskBand(0)
+            mask = np.full((20, 20), 255, dtype='uint8')
+            mask[5, 2] = 0
+            band.GetMaskBand().WriteArray(mask)
+            ds.FlushCache()
+            band = ds = None
+        self.assertTrue(Path(str(path) + '.msk').is_file())
         manifest, array, nodata, _out = self.run_dem([path], output_nodata=-32768.0)
         self.assertEqual(manifest['status'], 'completed')
+        self.assertEqual(array[5, 2], nodata)
+        self.assertEqual(array[5, 3], 200.0)
 
     def test_internal_explicit_mask_near_declared_values_fail_fast(self):
         path = self.tif(SEVEN, nodata=-9999.0)
