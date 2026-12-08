@@ -48,7 +48,7 @@ jobs:
               print('iteration=%d tests=%d failures=%d errors=%d skipped=%d' % (
                   iteration, result.testsRun, len(result.failures),
                   len(result.errors), len(result.skipped)), flush=True)
-              if result.testsRun != 3 or result.failures or result.errors or result.skipped:
+              if result.testsRun != 6 or result.failures or result.errors or result.skipped:
                   sys.exit(1)
               if not QgsCoordinateReferenceSystem('EPSG:6677').isValid():
                   raise RuntimeError('EPSG:6677 could not be resolved')
