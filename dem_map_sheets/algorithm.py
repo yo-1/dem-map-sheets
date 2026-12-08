@@ -110,7 +110,7 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):
         from osgeo import gdal, osr
         from .engine.input_sources import explicit_file_parameter
-        from .engine.dem_pipeline import run, _identity
+        from .engine.dem_pipeline import NoDataCollisionError, run, _identity, _warn_processing
         from .engine.terrainrgb import write_terrainrgb_xyz
         from .engine.run_record import finalize_run_record
         from .engine.provenance import add_output_file
@@ -171,10 +171,11 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         try:c['qgis_version']=Qgis.version()
         except Exception:pass  # nosec B110: 版取得はベストエフォート。失敗時はキー省略が仕様
         feedback.pushInfo(f'DEM Map Sheets v{VERSION}: 入力変換を開始します。')
-        result_identity=None
         try:
             manifest=run(c,result_dir,gdal,osr,feedback)
-            result_identity=_identity(result_dir)
+            trusted_identity=c.get('_result_dir_identity')
+            if trusted_identity is None or _identity(result_dir)!=trusted_identity:
+                raise OSError('結果フォルダーの所有を確認できません')
             xyz=''
             if self.parameterAsBool(parameters,'TERRAINRGB',context):
                 xyz=str(result_dir/'03_terrainrgb_xyz')
@@ -186,18 +187,19 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                 # タイル本体は数が多いため xyz.json のみハッシュする（初版の制約）
                 xyz_meta=Path(xyz)/'xyz.json'
                 if xyz_meta.is_file():add_output_file(manifest,result_dir,xyz_meta,feedback.isCanceled)
+                if _identity(result_dir)!=trusted_identity:
+                    raise OSError('結果フォルダーの所有を確認できません')
                 (result_dir/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
             feedback.setProgress(100)
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
                     'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json')}
         except Exception as exc:
             # Recording the failure must never mask the original
-            # exception (M-1b): a corrupt run.json or an unwritable
-            # result directory falls back silently.
+            # exception (M-1b), even if run.json is corrupt or unwritable.
             try:
                 # Engine failures own their own record. A path created or
                 # replaced after the call is never safe for a GUI-layer write.
-                trusted_identity=result_identity or c.get('_result_dir_identity')
+                trusted_identity=c.get('_result_dir_identity')
                 if trusted_identity is None or _identity(result_dir)!=trusted_identity:
                     raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
                 record=result_dir/'run.json'
@@ -205,14 +207,19 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                     failed=json.loads(record.read_text(encoding='utf-8')) if record.exists() else {'merge_priority':c['merge_priority']}
                 except Exception:
                     failed={'merge_priority':c['merge_priority']}
-                failed.update(status='cancelled' if feedback.isCanceled() else 'failed',error=str(exc))
+                cancelled=feedback.isCanceled() and not isinstance(exc, NoDataCollisionError)
+                failed.update(status='cancelled' if cancelled else 'failed',error=str(exc))
+                if _identity(result_dir)!=trusted_identity:
+                    raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
                 record.write_text(json.dumps(finalize_run_record(failed),ensure_ascii=False,indent=2),encoding='utf-8')
             except Exception as record_exc:
                 # The original exception still takes precedence, but the
                 # recording failure itself is logged, not silent (r4).
+                message=f'失敗記録を run.json へ保存できませんでした: {record_exc}'
+                _warn_processing(feedback, message)
                 try:
                     QgsMessageLog.logMessage(
-                        f'失敗記録を run.json へ保存できませんでした: {record_exc}',
+                        message,
                         'DEM Map Sheets', Qgis.MessageLevel.Warning)
                 except Exception:
                     # The message log itself failed; stderr is the
