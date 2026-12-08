@@ -113,6 +113,7 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         from .engine.dem_pipeline import NoDataCollisionError, run, _identity, _warn_processing
         from .engine.terrainrgb import write_terrainrgb_xyz
         from .engine.run_record import finalize_run_record
+        from .engine.run_manifest import failure_code, publish_manifest
         from .engine.provenance import add_output_file
         # GDAL exceptions are scoped inside engine run() (W-13); the
         # plugin must not flip the process-global setting for QGIS.
@@ -171,8 +172,11 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         try:c['qgis_version']=Qgis.version()
         except Exception:pass  # nosec B110: 版取得はベストエフォート。失敗時はキー省略が仕様
         feedback.pushInfo(f'DEM Map Sheets v{VERSION}: 入力変換を開始します。')
+        c['_defer_shared_manifest']=True
+        post_process=False
         try:
             manifest=run(c,result_dir,gdal,osr,feedback)
+            post_process=True
             trusted_identity=c.get('_result_dir_identity')
             if trusted_identity is None or _identity(result_dir)!=trusted_identity:
                 raise OSError('結果フォルダーの所有を確認できません')
@@ -191,6 +195,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                     raise OSError('結果フォルダーの所有を確認できません')
                 (result_dir/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
             feedback.setProgress(100)
+            publish_manifest(result_dir, trusted_identity, manifest,
+                             warn=lambda message: _warn_processing(feedback, message))
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
                     'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json')}
         except Exception as exc:
@@ -212,6 +218,9 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                 if _identity(result_dir)!=trusted_identity:
                     raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
                 record.write_text(json.dumps(finalize_run_record(failed),ensure_ascii=False,indent=2),encoding='utf-8')
+                publish_manifest(result_dir, trusted_identity, failed,
+                                 failure_code(failed['status'], exc, post_process=post_process),
+                                 warn=lambda message: _warn_processing(feedback, message))
             except Exception as record_exc:
                 # The original exception still takes precedence, but the
                 # recording failure itself is logged, not silent (r4).

@@ -79,7 +79,7 @@ def output_files(out_dir):
         if not path.is_file():
             continue
         rel = path.relative_to(out_dir)
-        if rel.parts[0] == 'work' or rel.as_posix() == 'run.json':
+        if rel.parts[0] == 'work' or rel.as_posix() in ('run.json', 'run_manifest.json'):
             continue
         result.append((path, rel.as_posix()))
     return result

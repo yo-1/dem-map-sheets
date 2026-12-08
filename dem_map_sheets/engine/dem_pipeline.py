@@ -12,6 +12,7 @@ import numpy as np
 from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, crs_of, discover, nodata_collision_error, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
 from .map_sheets import intersecting_sheets, dimensions
 from .run_record import finalize_run_record
+from .run_manifest import failure_code, publish_manifest
 from .provenance import build_failure_provenance, build_success_provenance
 
 
@@ -315,6 +316,10 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
         try:record['provenance']=build_failure_provenance(config,out,inputs,gdal,osr)
         except Exception:pass  # nosec B110: 来歴の失敗で失敗記録そのものを損なわない（ベストエフォート）
         (Path(out)/'run.json').write_text(json.dumps(finalize_run_record(record),ensure_ascii=False,indent=2),encoding='utf-8')
+        if not config.get('_defer_shared_manifest'):
+            publish_manifest(out, config.get('_result_dir_identity'), record,
+                             failure_code(record['status'], exc),
+                             warn=lambda message: _warn_processing(feedback, message))
     except Exception as record_exc:
         # Recording must never mask the original error; leave a
         # trace on stderr and let the original exception propagate.
@@ -697,7 +702,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
     owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
     _mark_directory(out,owned);_mark_directory(source_dir,owned)
-    caller_config['_result_dir_identity']=owned['dirs'][out]
+    caller_config['_result_dir_identity']=config['_result_dir_identity']=owned['dirs'][out]
     c['inputs']=discover(c['inputs'],'',c,feedback)
     mat_notes=[]
     try:
@@ -783,4 +788,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     _remove_owned_markers(owned)
     (out/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
     if not config.get('keep_work',False):shutil.rmtree(work,ignore_errors=True)
+    if not config.get('_defer_shared_manifest'):
+        publish_manifest(out, config['_result_dir_identity'], manifest,
+                         warn=lambda message: _warn_processing(feedback, message))
     return manifest

@@ -36,6 +36,7 @@ jobs:
           from osgeo import gdal
           print('Python:', sys.version, 'GDAL:', gdal.VersionInfo('--version'), flush=True)
           tests = [
+            ('test_run_manifest', 'SharedManifestTests'),
             ('test_pdal_report_version', 'PdalReportVersionTests.test_windows_linux_las_laz_csv_reports_share_provenance_rule'),
             ('test_failure_cleanup', 'PruneRobustnessTests.test_prune_is_recursive'),
             ('test_input_options', 'DiscoverTests.test_glob_pattern'),

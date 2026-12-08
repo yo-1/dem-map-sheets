@@ -311,7 +311,7 @@ def discover(inputs, base_dir, c, feedback=None):
             except FileNotFoundError:
                 mode = None
                 matches = []
-        if not matches:raise ValueError('No input matched: '+str(entry)+'（入力ファイルが見つかりません。パスの綴りとファイルの存在を確認してください）')
+        if not matches:raise InputNotFoundError('No input matched: '+str(entry)+'（入力ファイルが見つかりません。パスの綴りとファイルの存在を確認してください）')
         found=0
         companion_only=0
         for match in matches:
@@ -786,6 +786,10 @@ def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None,notes=None):
         results.append(normalize(mosaicpath,work/f'aligned_group_{i:06d}.tif',
             {**c,'input_crs':'','max_input_pixels':c['max_pixels']},gdal,osr,feedback,False,notes))
     return results
+
+
+class InputNotFoundError(ValueError):
+    """An explicitly requested input did not resolve to a file."""
 
 
 class NoUsableInputError(ValueError):

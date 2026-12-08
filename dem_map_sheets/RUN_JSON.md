@@ -55,3 +55,23 @@ work_retained_bytes, outputs_present`。
 - 対象は discover 後の主入力ファイルのみ。LEM と TFW 等の同梱ファイル、ZIP の展開物は対象外（ZIP は ZIP 自体）。
 - TerrainRGB はタイル本体をハッシュせず `xyz.json` のみ。
 - `run.json` 自身のハッシュは含めない。`commit` は `build_info.json` がある場合のみ。
+
+
+## 共有用 run_manifest.json（独立 schema_version 1）
+
+処理エンジンは内部記録の確定後に生成します。QGIS では XYZ を含む後処理を
+終え、最終状態の内部記録を確定してから原子的に公開します。共有用 JSON は
+許可した項目だけで新たに構築し、内部 run.json のキーと意味は従来どおりです。
+
+- status は内部記録の最終状態です。completed のとき shareable は true、
+  failed または cancelled のとき false です。qa_status は not_evaluated で、
+  shareable が true でも納品品質の合格判定は行いません。
+- 最小限の失敗記録、内部記録が存在しない場合、または安全に公開できない場合は
+  共有用ファイルを生成しません。公開処理の失敗は警告し、処理状態を変更しません。
+- failure_code は成功時 null、それ以外は input_mask_revival、nodata_collision、
+  input_not_found、post_process_failed、cancelled、unknown の固定値です。
+- 数値、固定列挙値、検証済み版・EPSG、既知の出力名とハッシュ・サイズのみを
+  共有します。入力名、エラー本文、診断、PNG タイルは共有用 JSON に含みません。
+  ハッシュを記録しない設定では、ハッシュ付き成果物一覧は空になります。
+- 共有用ファイル自身はハッシュ対象外です。共有には今回の処理が確定した
+  run_manifest.json を使用してください。

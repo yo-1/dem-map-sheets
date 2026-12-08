@@ -232,6 +232,51 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
             self.assertIn('失敗記録を run.json へ保存できませんでした', feedback.textLog())
             self.assertTrue((self._only_result_dir(parent) / 'run.json').is_dir())
 
+    def test_shared_manifest_is_finalized_after_terrainrgb(self):
+        from dem_map_sheets.engine import dem_pipeline, terrainrgb
+
+        def fake_run(config, output_dir, gdal, osr, feedback=None):
+            self.assertTrue(config['_defer_shared_manifest'])
+            out = Path(output_dir)
+            out.mkdir()
+            config['_result_dir_identity'] = dem_pipeline._identity(out)
+            record = dict(status='completed', merged_dem=str(out / '02_merged_dem.tif'),
+                          source_dems=[], output_nodata=-32768, work_retained='none',
+                          provenance={'status': 'complete', 'outputs': []})
+            (out / 'run.json').write_text(json.dumps(record), encoding='utf-8')
+            return record
+
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                parent = Path(directory)
+                algo, params = _algorithm_and_params(parent, ['unused.csv'])
+                params['TERRAINRGB'] = True
+
+                def write_tiles(_dem, xyz, *args, **kwargs):
+                    path = Path(xyz)
+                    self.assertFalse((path.parent / 'run_manifest.json').exists())
+                    if fail:
+                        raise RuntimeError('private post-process exception')
+                    path.mkdir()
+                    (path / 'xyz.json').write_text('{}', encoding='utf-8')
+                    return {}
+
+                with mock.patch.object(dem_pipeline, 'run', fake_run), mock.patch.object(
+                        terrainrgb, 'write_terrainrgb_xyz', write_tiles):
+                    if fail:
+                        self._run_expecting_failure(algo, params)
+                    else:
+                        algo.processAlgorithm(params, QgsProcessingContext(), QgsProcessingFeedback())
+                root = self._only_result_dir(parent)
+                result = json.loads((root / 'run_manifest.json').read_text(encoding='utf-8'))
+                if fail:
+                    self.assertEqual((result['status'], result['shareable'], result['failure_code']),
+                                     ('failed', False, 'post_process_failed'))
+                    self.assertEqual(result['outputs'], [])
+                else:
+                    self.assertTrue(result['shareable'])
+                    self.assertEqual(result['outputs'][0]['path'], '03_terrainrgb_xyz/xyz.json')
+
 
 if __name__ == '__main__':
     unittest.main()
