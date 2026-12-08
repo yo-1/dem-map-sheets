@@ -245,12 +245,23 @@ def prune_work_after_failure(work,keep_suffixes=('.log','.stderr','.stdout','.js
     return removed,retained
 
 
+def _warn_processing(feedback, message):
+    """Report diagnostics without masking the processing exception."""
+    try:
+        if feedback is not None and hasattr(feedback, 'pushWarning'):
+            feedback.pushWarning(message)
+            return
+    except Exception:
+        pass
+    print(message, file=sys.stderr)
+
+
 def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None,owned=None):
     """Prune the failed run's work directory (unless keep_work) and
     record the failure in run.json. Never raises."""
     try:
         if owned is not None and not _owned_directory(Path(out),owned):
-            print('run output directory was replaced; failure recording skipped',file=sys.stderr)
+            _warn_processing(feedback, '失敗記録を run.json へ保存できませんでした: 結果フォルダーの所有を確認できません')
             return
         if owned is not None:_remove_owned_markers(owned)
         keep=bool(config.get('keep_work',False))
@@ -307,7 +318,7 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
     except Exception as record_exc:
         # Recording must never mask the original error; leave a
         # trace on stderr and let the original exception propagate.
-        print(f'run.json への失敗記録に失敗しました: {record_exc}',file=sys.stderr)
+        _warn_processing(feedback, f'失敗記録を run.json へ保存できませんでした: {record_exc}')
 
 
 def merge_geotiffs(inputs,dest,gdal,first_wins=False,output_bounds=None,width=None,height=None,
@@ -757,10 +768,13 @@ def _run(config,output_dir,gdal,osr,feedback=None):
         safety=isinstance(exc,NoDataCollisionError)
         try:
             cleanup=_cleanup_safe_stop(out,owned) if safety else None
+            if cleanup is not None and cleanup['remaining']:
+                remaining = '\n'.join(f"{item['path']}: {item['reason']}" for item in cleanup['remaining'])
+                _warn_processing(feedback, f'安全停止後に削除できなかった成果物があります。\n{remaining}')
             if not safety:_remove_owned_markers(owned)
             _record_failure(out,work,config,exc,feedback,c.get('inputs'),gdal,osr,cleanup,owned if safety else None)
         except BaseException as record_exc:
-            print(f'安全停止の後処理に失敗しました: {record_exc}',file=sys.stderr)
+            _warn_processing(feedback, f'安全停止の後処理に失敗しました。run.json の失敗記録を確認できません: {record_exc}')
         finally:
             try:_remove_owned_markers(owned)
             except BaseException as marker_exc:
