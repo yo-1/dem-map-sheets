@@ -995,7 +995,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
 
         def save_safety_report():
             directory=Path(work)
-            directory.mkdir(parents=True,exist_ok=False)
+            directory.mkdir(exist_ok=False)
             with (directory/'input_report.json').open('x',encoding='utf-8') as stream:
                 json.dump(report,stream,ensure_ascii=False,indent=2)
 
