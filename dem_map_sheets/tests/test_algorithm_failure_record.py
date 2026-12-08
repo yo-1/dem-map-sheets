@@ -77,9 +77,10 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
         finally:
             super().tearDownClass()
 
-    def _run_expecting_failure(self, algo, params):
+    def _run_expecting_failure(self, algo, params, feedback=None):
         context = QgsProcessingContext()
-        feedback = QgsProcessingFeedback()
+        if feedback is None:
+            feedback = QgsProcessingFeedback()
         with self.assertRaises(QgsProcessingException) as ctx:
             algo.processAlgorithm(params, context, feedback)
         return ctx.exception
@@ -178,6 +179,58 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
             external=next(p for p in parent.iterdir() if p.name.startswith('demmap_') and not p.name.endswith('original'))
             self.assertFalse((external/'run.json').exists())
             self.assertEqual((external/'external.txt').read_text(),'keep')
+
+    def test_replacement_before_first_gui_identity_check_is_not_adopted(self):
+        import dem_map_sheets.engine.terrainrgb as terrainrgb
+        import dem_map_sheets.engine.dem_pipeline as pipeline
+
+        def fake_run(config, output_dir, gdal, osr, feedback=None):
+            out = Path(output_dir)
+            out.mkdir()
+            config['_result_dir_identity'] = pipeline._identity(out)
+            (out / 'run.json').write_text('original record', encoding='utf-8')
+            out.rename(out.with_name('original'))
+            out.mkdir()
+            (out / 'external.txt').write_text('keep', encoding='utf-8')
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            algo, params = _algorithm_and_params(parent, ['unused.csv'])
+            params['TERRAINRGB'] = True
+            feedback = QgsProcessingFeedback()
+            with mock.patch.object(pipeline, 'run', fake_run), mock.patch.object(
+                    terrainrgb, 'write_terrainrgb_xyz') as write_tiles:
+                exc = self._run_expecting_failure(algo, params, feedback)
+            write_tiles.assert_not_called()
+            self.assertIn('結果フォルダーの所有', str(exc))
+            self.assertIn('失敗記録を run.json へ保存できませんでした', feedback.textLog())
+            replacement = next(path for path in parent.iterdir() if path.name != 'original')
+            self.assertEqual(list(replacement.iterdir()), [replacement / 'external.txt'])
+            self.assertEqual((replacement / 'external.txt').read_text(encoding='utf-8'), 'keep')
+            self.assertEqual((parent / 'original' / 'run.json').read_text(encoding='utf-8'),
+                             'original record')
+
+    def test_unwritable_failure_record_warns_and_preserves_original_exception(self):
+        import dem_map_sheets.engine.dem_pipeline as pipeline
+
+        def fake_run(config, output_dir, gdal, osr, feedback=None):
+            out = Path(output_dir)
+            out.mkdir()
+            config['_result_dir_identity'] = pipeline._identity(out)
+            (out / 'run.json').mkdir()
+            feedback.cancel()
+            raise pipeline.NoDataCollisionError('original collision')
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            algo, params = _algorithm_and_params(parent, ['unused.csv'])
+            feedback = QgsProcessingFeedback()
+            with mock.patch.object(pipeline, 'run', fake_run):
+                exc = self._run_expecting_failure(algo, params, feedback)
+            self.assertEqual(str(exc), 'original collision')
+            self.assertIn('失敗記録を run.json へ保存できませんでした', feedback.textLog())
+            self.assertTrue((self._only_result_dir(parent) / 'run.json').is_dir())
 
 
 if __name__ == '__main__':
