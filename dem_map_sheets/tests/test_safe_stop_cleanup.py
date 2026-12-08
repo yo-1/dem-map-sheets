@@ -48,6 +48,43 @@ class SafeStopCleanupTests(unittest.TestCase):
                 self.assertFalse((out/'01_source_dem'/'dem_00001.tif').exists())
                 self.assertEqual(record['outputs_present'],[])
 
+    def test_run_warns_of_retained_product_and_preserves_collision(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / 'out'
+            source = Path(root) / 'input.tif'
+            source.write_bytes(b'fixture')
+            config = {'input_type': 'raster', 'inputs': [str(source)],
+                      'target_crs': 'EPSG:6677', 'cell_size': 1, 'merge_priority': 'first'}
+            feedback = ActiveFeedback()
+            feedback.pushWarning = mock.Mock()
+            collision = NoDataCollisionError('original collision')
+            collision.detail = {'role': 'output'}
+
+            def materialize(path, dest, *args):
+                if path == 'second':
+                    raise collision
+                Path(dest).write_bytes(b'dem')
+                return str(dest)
+
+            with mock.patch.object(dp, 'prepare_inputs', return_value=(
+                    {'inputs': ['first', 'second']}, {})), mock.patch.object(
+                    dp, 'materialize_geotiff', side_effect=materialize), mock.patch.object(
+                    dp, '_remove_verified_product', side_effect=PermissionError('locked')):
+                with self.assertRaises(NoDataCollisionError) as caught:
+                    dp.run(config, out, gdal, osr, feedback)
+
+            self.assertIs(caught.exception, collision)
+            feedback.pushWarning.assert_called_once()
+            message = feedback.pushWarning.call_args.args[0]
+            self.assertIn('01_source_dem/dem_00001.tif: locked', message)
+            record = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            self.assertEqual(record['status'], 'failed')
+            self.assertEqual(record['failure_detail'], collision.detail)
+            self.assertEqual(record['safe_stop_cleanup']['remaining'], [
+                {'path': '01_source_dem/dem_00001.tif', 'reason': 'locked'}
+            ])
+            self.assertEqual((out / '01_source_dem' / 'dem_00001.tif').read_bytes(), b'dem')
+
     def _owned(self, root):
         out=Path(root)/'out';out.mkdir()
         source=out/'01_source_dem';source.mkdir()
