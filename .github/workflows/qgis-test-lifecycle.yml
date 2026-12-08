@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - 'dem_map_sheets/tests/**'
+      - 'validation/**'
       - '.github/workflows/qgis-test-lifecycle.yml'
   push:
     paths:
       - 'dem_map_sheets/tests/**'
+      - 'validation/**'
       - '.github/workflows/qgis-test-lifecycle.yml'
 
 jobs:
