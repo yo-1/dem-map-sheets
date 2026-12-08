@@ -99,6 +99,18 @@ def _unlink(root, name, descriptor):
         pass
 
 
+def _signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _opened_output_matches(path_info, file_info, size, *, windows):
+    if path_info.st_nlink != 1 or path_info.st_size != size or file_info.st_size != size:
+        return False
+    # Windows lstat() and the CRT-backed fstat() may use different file
+    # identifiers. Compare each with a later sample from the same API.
+    return windows or os.path.samestat(path_info, file_info)
+
+
 def _verify_output(root, name, size, digest, descriptor):
     path = root / name
     parent_fd = None
@@ -113,15 +125,14 @@ def _verify_output(root, name, size, digest, descriptor):
         fd = os.open(path if directory is None else path.name, flags, dir_fd=directory)
         with os.fdopen(fd, 'rb') as stream:
             opened = os.fstat(stream.fileno())
-            signature = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-            if signature(info) != signature(opened) or opened.st_nlink != 1 or opened.st_size != size:
+            if not _opened_output_matches(info, opened, size, windows=os.name == 'nt'):
                 raise OSError('shared output identity or size changed')
             computed = hashlib.sha256()
             for block in iter(lambda: stream.read(1024 * 1024), b''):
                 computed.update(block)
-            if (signature(opened) != signature(os.fstat(stream.fileno()))
+            if (_signature(opened) != _signature(os.fstat(stream.fileno()))
                     or computed.hexdigest() != digest
-                    or signature(opened) != signature(_checked_stat(path, directory=False))):
+                    or _signature(info) != _signature(_checked_stat(path, directory=False))):
                 raise OSError('shared output changed after recording')
     finally:
         if parent_fd is not None:

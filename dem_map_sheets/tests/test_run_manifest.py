@@ -71,6 +71,14 @@ class SharedManifestTests(unittest.TestCase):
             self.assertNotIn(value, json.dumps(result, ensure_ascii=False))
         self.assertEqual(self.warnings, [])
 
+    def test_windows_path_and_open_file_identifiers_need_not_have_same_format(self):
+        from types import SimpleNamespace
+        path = SimpleNamespace(st_dev=5, st_ino=123456, st_nlink=1, st_size=3)
+        opened = SimpleNamespace(st_dev=0, st_ino=0, st_nlink=0, st_size=3)
+        self.assertTrue(run_manifest._opened_output_matches(path, opened, 3, windows=True))
+        self.assertFalse(run_manifest._opened_output_matches(path, opened, 3, windows=False))
+        self.assertFalse(run_manifest._opened_output_matches(path, opened, 4, windows=True))
+
     def test_final_status_and_typed_failure_codes(self):
         collision = NoDataCollisionError('private')
         collision.detail = [{'role': 'input_mask_revival', 'source': 'secret'}]
