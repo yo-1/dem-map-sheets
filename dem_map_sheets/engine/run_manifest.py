@@ -139,9 +139,10 @@ def _read_verified(fd, name, size, digest, mount, *, collect=False):
         stream = os.fdopen(os.open(name, flags, dir_fd=fd), 'rb')
     with stream:
         opened = os.fstat(stream.fileno())
+        opened_mount = opened.st_dev if isinstance(fd, Path) else _mount(stream.fileno())
         if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or
                 opened.st_size != size or not os.path.samestat(before, opened) or
-                _mount(stream.fileno()) != mount):
+                opened_mount != mount):
             raise OSError('共有ファイルの種別・サイズ・マウントが一致しません')
         checksum = hashlib.sha256()
         data = bytearray()
@@ -162,10 +163,11 @@ def _verify_output(name, size, digest, descriptor, mount):
         _read_verified(descriptor, name, size, digest, mount)
         return
     with _directory(components[0], descriptor) as child:
+        expected = _directory_info(child)
         if _mount(child) != mount:
             raise OSError('成果物が別のマウントにあります')
         _read_verified(child, components[1], size, digest, mount)
-        if not os.path.samestat(_directory_info(child), _named_stat(descriptor, components[0])):
+        if not os.path.samestat(expected, _named_stat(descriptor, components[0])):
             raise OSError('成果物のフォルダーが置き換えられました')
 
 
@@ -268,6 +270,10 @@ def print_publication_notice(message):
     try:
         print(message)
     except UnicodeEncodeError:
+        if message == windows.SCOPE_NOTICE:
+            print('Windows shared manifests require private local NTFS. Concurrent third-party '
+                  'path replacement protection is tracked in Issue #57.')
+            return
         print('Shared output is unavailable on this platform. No reference was issued. '
               'Legacy run_manifest.json is not valid publication evidence.')
 
@@ -304,14 +310,16 @@ def publish_manifest(out, identity, record, code=None, *, warn, inform=print_pub
                 raise OSError('共有用ファイルのサイズ上限を超えました')
             # The engine reserves each result root exclusively with mkdir.
             with _new_private_directory('shared', fd, mount) as shared:
+                shared_info = _directory_info(shared)
                 with _new_private_directory(run_id, shared, mount) as generation:
+                    generation_info = _directory_info(generation)
                     _commit_generation(generation, payload)
                     digest = hashlib.sha256(payload).hexdigest()
                     with _owned_root(root, identity) as (current, current_mount):
                         _reject_legacy(current)
                         if (current_mount != mount or
-                                not os.path.samestat(_directory_info(shared), _named_stat(current, 'shared')) or
-                                not os.path.samestat(_directory_info(generation), _named_stat(shared, run_id))):
+                                not os.path.samestat(shared_info, _named_stat(current, 'shared')) or
+                                not os.path.samestat(generation_info, _named_stat(shared, run_id))):
                             raise OSError('共有フォルダーが置き換えられました')
                         _read_verified(generation, MANIFEST_NAME, len(payload), digest, mount)
             if data['shareable']:
@@ -338,6 +346,8 @@ def verify_publication(out, reference):
     with _owned_root(Path(out).absolute()) as (fd, mount):
         _reject_legacy(fd)
         with _directory('shared', fd) as shared, _directory(run_id, shared) as generation:
+            shared_info = _directory_info(shared)
+            generation_info = _directory_info(generation)
             if _mount(shared) != mount or _mount(generation) != mount:
                 raise OSError('公開世代が別のマウントにあります')
             data = json.loads(_read_verified(generation, MANIFEST_NAME, size, digest, mount, collect=True))
@@ -354,8 +364,8 @@ def verify_publication(out, reference):
             with _owned_root(Path(out).absolute(), (info.st_dev, info.st_ino)) as (current, current_mount):
                 _reject_legacy(current)
                 if (current_mount != mount
-                        or not os.path.samestat(_directory_info(shared), _named_stat(current, 'shared'))
-                        or not os.path.samestat(_directory_info(generation), _named_stat(shared, run_id))):
+                        or not os.path.samestat(shared_info, _named_stat(current, 'shared'))
+                        or not os.path.samestat(generation_info, _named_stat(shared, run_id))):
                     raise OSError('共有フォルダーが置き換えられました')
                 _read_verified(generation, MANIFEST_NAME, size, digest, mount)
         return data

@@ -280,7 +280,8 @@ class SharedManifestTests(unittest.TestCase):
         internal, reference = dem_pipeline.run_with_publication(config, out, gdal, osr)
         self.assertEqual(internal['status'], 'completed')
         self.assertEqual(json.loads((out / 'run.json').read_text(encoding='utf-8')), internal)
-        if sys.platform == 'linux':
+        if sys.platform in ('linux', 'win32'):
+            self.assertIsNotNone(reference)
             self.assertTrue(shared.verify_publication(out, reference)['shareable'])
         else:
             self.assertIsNone(reference)

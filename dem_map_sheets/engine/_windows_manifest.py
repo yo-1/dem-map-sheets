@@ -90,22 +90,19 @@ def require_private_root(root):
 
 def commit_generation(directory, name, payload):
     """Flush a fresh staging file, then rename without replacing on Windows."""
-    with tempfile.NamedTemporaryFile(dir=directory, prefix='.manifest-', delete=False) as stream:
-        temporary = stream.name
-        try:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.manifest-', delete=False) as stream:
+            temporary = stream.name
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        except BaseException:
-            stream.close()
-            os.unlink(temporary)
-            raise
-    try:
         # On Windows rename fails when the destination already exists.
         os.rename(temporary, directory / name)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
