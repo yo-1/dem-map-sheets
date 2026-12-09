@@ -257,6 +257,17 @@ def _warn_processing(feedback, message):
     print(message, file=sys.stderr)
 
 
+def _inform_publication(feedback, message):
+    """Report sharing availability separately from processing diagnostics."""
+    try:
+        if feedback is not None and hasattr(feedback, 'pushInfo'):
+            feedback.pushInfo(message)
+            return
+    except Exception:
+        pass
+    print(message)
+
+
 def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None,owned=None):
     """Prune the failed run's work directory (unless keep_work) and
     record the failure in run.json. Never raises."""
@@ -319,7 +330,8 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
         if not config.get('_defer_shared_manifest'):
             publish_manifest(out, config.get('_result_dir_identity'), record,
                              failure_code(record['status'], exc),
-                             warn=lambda message: _warn_processing(feedback, message))
+                             warn=lambda message: _warn_processing(feedback, message),
+                             inform=lambda message: _inform_publication(feedback, message))
     except Exception as record_exc:
         # Recording must never mask the original error; leave a
         # trace on stderr and let the original exception propagate.
@@ -796,7 +808,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     if not config.get('keep_work',False):shutil.rmtree(work,ignore_errors=True)
     if not config.get('_defer_shared_manifest'):
         reference = publish_manifest(out, config['_result_dir_identity'], manifest,
-                                     warn=lambda message: _warn_processing(feedback, message))
+                                     warn=lambda message: _warn_processing(feedback, message),
+                                     inform=lambda message: _inform_publication(feedback, message))
     else:
         reference = None
     return manifest, reference
