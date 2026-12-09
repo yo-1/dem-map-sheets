@@ -11,7 +11,7 @@ from qgis.core import (
     QgsProcessingParameterBoolean, QgsProcessingParameterFolderDestination,
     QgsProcessingParameterFile, QgsProcessingParameterString, QgsMessageLog,
     QgsProcessingOutputRasterLayer, QgsProcessingOutputFolder,
-    QgsProcessingOutputFile, QgsVariantUtils,
+    QgsProcessingOutputFile, QgsProcessingOutputString, QgsVariantUtils,
 )
 
 
@@ -101,18 +101,25 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterNumber.Type.Double,-9999.0))
         self.addParameter(QgsProcessingParameterBoolean('SKIP_INVALID','読み込めない入力ラスターを警告してスキップする',False))
         self.addParameter(QgsProcessingParameterBoolean('KEEP_WORK','中間変換ファイルを残す',False))
+        self.addParameter(QgsProcessingParameterBoolean(
+            'WINDOWS_PRIVATE_PUBLICATION',
+            '共有用 manifest を作成し、結果フォルダーへのアクセスを制限する（Windows のみ）',
+            defaultValue=False))
         self.addParameter(QgsProcessingParameterFolderDestination('OUTPUT','出力先の親フォルダー'))
         self.addOutput(QgsProcessingOutputRasterLayer('MERGED_DEM','結合GeoTIFF DEM'))
         self.addOutput(QgsProcessingOutputFolder('SOURCE_DEMS','入力別GeoTIFF DEM'))
         self.addOutput(QgsProcessingOutputFolder('XYZ_FOLDER','TerrainRGB XYZフォルダー'))
         self.addOutput(QgsProcessingOutputFile('MANIFEST','処理記録 run.json'))
+        self.addOutput(QgsProcessingOutputString('SHARED_MANIFEST_REFERENCE','共有用 manifest の実行参照'))
 
     def processAlgorithm(self, parameters, context, feedback):
         from osgeo import gdal, osr
         from .engine.input_sources import explicit_file_parameter
-        from .engine.dem_pipeline import NoDataCollisionError, run, _identity, _warn_processing
+        from .engine.dem_pipeline import (NoDataCollisionError, run, _identity,
+                                          _warn_processing, _inform_publication)
         from .engine.terrainrgb import write_terrainrgb_xyz
         from .engine.run_record import finalize_run_record
+        from .engine.run_manifest import failure_code, publish_manifest
         from .engine.provenance import add_output_file
         # GDAL exceptions are scoped inside engine run() (W-13); the
         # plugin must not flip the process-global setting for QGIS.
@@ -164,15 +171,19 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             priority_metadata=self.parameterAsFile(parameters,'PRIORITY_METADATA',context),
             max_priority_sheets=self.parameterAsInt(parameters,'PRIORITY_MAX_SHEETS',context),
             skip_invalid_rasters=self.parameterAsBool(parameters,'SKIP_INVALID',context),
-            keep_work=self.parameterAsBool(parameters,'KEEP_WORK',context))
+            keep_work=self.parameterAsBool(parameters,'KEEP_WORK',context),
+            windows_private_publication=self.parameterAsBool(parameters,'WINDOWS_PRIVATE_PUBLICATION',context))
         grid_ref=self.parameterAsEnum(parameters,'FOREST_GRID_REF',context)
         if grid_ref in (1,2):
             c['forest_grid_coordinate_reference']=['center','upper_left'][grid_ref-1]
         try:c['qgis_version']=Qgis.version()
         except Exception:pass  # nosec B110: 版取得はベストエフォート。失敗時はキー省略が仕様
         feedback.pushInfo(f'DEM Map Sheets v{VERSION}: 入力変換を開始します。')
+        c['_defer_shared_manifest']=True
+        post_process=False
         try:
             manifest=run(c,result_dir,gdal,osr,feedback)
+            post_process=True
             trusted_identity=c.get('_result_dir_identity')
             if trusted_identity is None or _identity(result_dir)!=trusted_identity:
                 raise OSError('結果フォルダーの所有を確認できません')
@@ -191,8 +202,13 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                     raise OSError('結果フォルダーの所有を確認できません')
                 (result_dir/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
             feedback.setProgress(100)
+            reference = publish_manifest(result_dir, trusted_identity, manifest,
+                             warn=lambda message: _warn_processing(feedback, message),
+                             inform=lambda message: _inform_publication(feedback, message),
+                             windows_private=c['windows_private_publication'])
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
-                    'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json')}
+                    'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json'),
+                    'SHARED_MANIFEST_REFERENCE':json.dumps(reference) if reference is not None else ''}
         except Exception as exc:
             # Recording the failure must never mask the original
             # exception (M-1b), even if run.json is corrupt or unwritable.
@@ -212,6 +228,11 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                 if _identity(result_dir)!=trusted_identity:
                     raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
                 record.write_text(json.dumps(finalize_run_record(failed),ensure_ascii=False,indent=2),encoding='utf-8')
+                publish_manifest(result_dir, trusted_identity, failed,
+                                 failure_code(failed['status'], exc, post_process=post_process),
+                                 warn=lambda message: _warn_processing(feedback, message),
+                                 inform=lambda message: _inform_publication(feedback, message),
+                             windows_private=c['windows_private_publication'])
             except Exception as record_exc:
                 # The original exception still takes precedence, but the
                 # recording failure itself is logged, not silent (r4).
