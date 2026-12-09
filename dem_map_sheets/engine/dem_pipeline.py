@@ -12,7 +12,7 @@ import numpy as np
 from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, crs_of, discover, nodata_collision_error, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
 from .map_sheets import intersecting_sheets, dimensions
 from .run_record import finalize_run_record
-from .run_manifest import failure_code, publish_manifest
+from .run_manifest import failure_code, publish_manifest, print_publication_notice
 from .provenance import build_failure_provenance, build_success_provenance
 
 
@@ -265,7 +265,7 @@ def _inform_publication(feedback, message):
             return
     except Exception:
         pass
-    print(message)
+    print_publication_notice(message)
 
 
 def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None,owned=None):
