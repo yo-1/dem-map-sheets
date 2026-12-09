@@ -204,6 +204,36 @@ jobs:
               if result.returncode:
                   raise SystemExit(f'Distribution ZIP Bandit scan blocked release (exit {result.returncode})')
           PYSCAN
+      - name: Confirm the Bandit gate fails on a known-positive ZIP fixture
+        run: |
+          python3 - <<'PYNEG'
+          import os
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from zipfile import ZipFile
+          import subprocess
+          import sys
+
+          archives = list((Path(os.environ['RUNNER_TEMP']) / 'zip').glob('*.zip'))
+          assert len(archives) == 1
+          with TemporaryDirectory() as extracted:
+              with ZipFile(archives[0]) as archive:
+                  archive.extractall(extracted)
+              root = Path(extracted) / 'dem_map_sheets'
+              assert (root / 'metadata.txt').is_file()
+              # Add an isolated, provably unsafe literal; do not mutate the release ZIP.
+              (root / '_security_gate_negative_fixture.py').write_text(
+                  'import subprocess\\nsubprocess.Popen("echo risk", shell=True)\\n',
+                  encoding='utf-8',
+              )
+              result = subprocess.run(
+                  [sys.executable, '-m', 'bandit', '-r', str(root),
+                   '--severity-level', 'low', '--confidence-level', 'low'],
+                  check=False,
+              )
+              if result.returncode != 1:
+                  raise SystemExit('ERROR: known Bandit violation was NOT blocked')
+          PYNEG
       - name: Upload the ZIP and its manifest
         uses: actions/upload-artifact@v7
         with:
