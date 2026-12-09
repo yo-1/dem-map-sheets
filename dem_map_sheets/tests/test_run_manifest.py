@@ -86,9 +86,9 @@ class SharedManifestTests(unittest.TestCase):
             for directory in [*reversed(generation.parents), generation]:
                 if directory.lstat().st_file_attributes & 0x400:
                     self.skipTest('probe path contains a reparse point')
-                # FILE_READ_ATTRIBUTES, share read/write only, OPEN_EXISTING,
+                # FILE_LIST_DIRECTORY + FILE_READ_ATTRIBUTES, share read/write only, OPEN_EXISTING,
                 # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-                handle = create(str(directory), 0x80, 3, None, 3, 0x02200000, None)
+                handle = create(str(directory), 0x81, 3, None, 3, 0x02200000, None)
                 if handle == invalid:
                     self.skipTest(f'directory handle unavailable: {ctypes.get_last_error()}')
                 locks.callback(close, handle)
