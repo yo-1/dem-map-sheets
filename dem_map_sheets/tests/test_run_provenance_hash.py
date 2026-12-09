@@ -211,7 +211,7 @@ class ProvenanceRunTests(unittest.TestCase):
         real = provenance.sha256_of
 
         def flaky(path, is_canceled=None):
-            if Path(path).name == 'dem.tif' and 'd1' in str(path):
+            if Path(path).resolve() == self.a.resolve():
                 raise PermissionError('denied')
             return real(path, is_canceled)
         with mock.patch.object(provenance, 'sha256_of', side_effect=flaky):
