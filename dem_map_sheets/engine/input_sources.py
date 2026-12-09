@@ -993,9 +993,9 @@ def _save_input_diagnostic(save, feedback):
         except UnicodeEncodeError:
             try:
                 print('Could not save input_report.json.', file=sys.stderr)
-            except OSError:
+            except (OSError, ValueError):
                 pass
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 
