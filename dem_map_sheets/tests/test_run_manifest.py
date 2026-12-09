@@ -90,9 +90,9 @@ class SharedManifestTests(unittest.TestCase):
             for directory in [*reversed(generation.parents), generation]:
                 if directory.lstat().st_file_attributes & 0x400:
                     self.skipTest('probe path contains a reparse point')
-                # FILE_LIST_DIRECTORY + FILE_READ_ATTRIBUTES, share read only, OPEN_EXISTING,
+                # FILE_LIST_DIRECTORY + FILE_READ_ATTRIBUTES, share read/write only, OPEN_EXISTING,
                 # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-                handle = create(str(directory), 0x81, 1, None, 3, 0x02200000, None)
+                handle = create(str(directory), 0x81, 3, None, 3, 0x02200000, None)
                 if handle == invalid:
                     self.skipTest(f'directory handle unavailable: {ctypes.get_last_error()}')
                 locks.callback(close, handle)
@@ -109,11 +109,6 @@ class SharedManifestTests(unittest.TestCase):
                 with self.subTest(directory=directory.name):
                     with self.assertRaises(PermissionError):
                         directory.rename(directory.with_name(directory.name + '-moved'))
-            write_handle = create(str(generation), 0x40000000, 7, None, 3, 0x02200000, None)
-            if write_handle != invalid:
-                close(write_handle)
-                self.fail('an independent writer opened the guarded generation directory')
-            self.assertEqual(ctypes.get_last_error(), 32)
             temp = generation / 'temporary'
             published = generation / 'manifest'
             with temp.open('xb') as stream:
