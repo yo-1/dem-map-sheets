@@ -12,7 +12,7 @@ import numpy as np
 from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, crs_of, discover, nodata_collision_error, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
 from .map_sheets import intersecting_sheets, dimensions
 from .run_record import finalize_run_record
-from .run_manifest import failure_code, publish_manifest, print_publication_notice
+from .run_manifest import failure_code, publish_manifest
 from .provenance import build_failure_provenance, build_success_provenance
 
 
@@ -257,17 +257,6 @@ def _warn_processing(feedback, message):
     print(message, file=sys.stderr)
 
 
-def _inform_publication(feedback, message):
-    """Report sharing availability separately from processing diagnostics."""
-    try:
-        if feedback is not None and hasattr(feedback, 'pushInfo'):
-            feedback.pushInfo(message)
-            return
-    except Exception:
-        pass
-    print_publication_notice(message)
-
-
 def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None,owned=None):
     """Prune the failed run's work directory (unless keep_work) and
     record the failure in run.json. Never raises."""
@@ -330,9 +319,7 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
         if not config.get('_defer_shared_manifest'):
             publish_manifest(out, config.get('_result_dir_identity'), record,
                              failure_code(record['status'], exc),
-                             warn=lambda message: _warn_processing(feedback, message),
-                             inform=lambda message: _inform_publication(feedback, message),
-                             windows_private=config.get('windows_private_publication') is True)
+                             warn=lambda message: _warn_processing(feedback, message))
     except Exception as record_exc:
         # Recording must never mask the original error; leave a
         # trace on stderr and let the original exception propagate.
@@ -718,8 +705,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
         raise ValueError('Invalid target_crs: '+str(c['target_crs'])
             +'（対象CRSが解釈できません。有効なCRS（例：EPSG:6677）を指定してください）') from exc
     out=Path(output_dir)
-    private_windows = os.name == 'nt' and c.get('windows_private_publication') is True
-    out.mkdir(mode=0o700 if private_windows else 0o777,parents=True,exist_ok=False)
+    out.mkdir(parents=True,exist_ok=False)
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
     owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
     _mark_directory(out,owned);_mark_directory(source_dir,owned)
@@ -811,9 +797,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     if not config.get('keep_work',False):shutil.rmtree(work,ignore_errors=True)
     if not config.get('_defer_shared_manifest'):
         reference = publish_manifest(out, config['_result_dir_identity'], manifest,
-                                     warn=lambda message: _warn_processing(feedback, message),
-                                     inform=lambda message: _inform_publication(feedback, message),
-                             windows_private=config.get('windows_private_publication') is True)
+                                     warn=lambda message: _warn_processing(feedback, message))
     else:
         reference = None
     return manifest, reference
