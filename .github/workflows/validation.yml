@@ -223,7 +223,7 @@ jobs:
               assert (root / 'metadata.txt').is_file()
               # Add an isolated, provably unsafe literal; do not mutate the release ZIP.
               (root / '_security_gate_negative_fixture.py').write_text(
-                  'import subprocess\\nsubprocess.Popen("echo risk", shell=True)\\n',
+                  'import subprocess\nsubprocess.Popen("echo risk", shell=True)\n',
                   encoding='utf-8',
               )
               result = subprocess.run(
