@@ -85,7 +85,7 @@ work_retained_bytes, outputs_present`。
   最小または未生成の内部記録からは共有 JSON を作りません。`qa_status` は
   `not_evaluated` です。失敗コードは `input_mask_revival`、`nodata_collision`、
   `input_not_found`、`post_process_failed`、`cancelled`、`unknown` の固定値です。
-- 公開は Linux の ext4、XFS、tmpfs で記述子拘束と匿名ファイルの原子的確定が使える場合に
+- 公開は Linux の ext4、tmpfs で記述子拘束と匿名ファイルの原子的確定が使える場合に
   限定します。リンク・別マウントを越える経路、未検証のファイルシステム、Windows では
   安全側に共有を拒否し、内部処理の結果を保ちます。Windows のネイティブ操作先拘束は
   実機で立証後に対応します。

@@ -6,9 +6,9 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
-import uuid
 
 from .input_sources import InputNotFoundError, NoDataCollisionError
 
@@ -78,7 +78,7 @@ def _local_filesystem(fd):
     with open('/proc/self/mountinfo', encoding='utf-8') as stream:
         for line in stream:
             before, after = line.split(' - ', 1)
-            if before.split()[0] == mount and after.split()[0] in ('ext4', 'xfs', 'tmpfs'):
+            if before.split()[0] == mount and after.split()[0] in ('ext4', 'tmpfs'):
                 return mount
     raise OSError('出力ファイルシステムの安全性を確認できません')
 
@@ -248,7 +248,7 @@ def publish_manifest(out, identity, record, code=None, *, warn):
             data = _build(record, code, fd, mount)
             if data is None:
                 return None
-            run_id = uuid.uuid4().hex
+            run_id = secrets.token_hex(16)
             data['run_id'] = run_id
             payload = (json.dumps(data, ensure_ascii=True, allow_nan=False, indent=2) + '\n').encode('ascii')
             if len(payload) > MAX_MANIFEST_BYTES:
