@@ -111,7 +111,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):
         from osgeo import gdal, osr
         from .engine.input_sources import explicit_file_parameter
-        from .engine.dem_pipeline import NoDataCollisionError, run, _identity, _warn_processing
+        from .engine.dem_pipeline import (NoDataCollisionError, run, _identity,
+                                          _warn_processing, _inform_publication)
         from .engine.terrainrgb import write_terrainrgb_xyz
         from .engine.run_record import finalize_run_record
         from .engine.run_manifest import failure_code, publish_manifest
@@ -197,7 +198,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                 (result_dir/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
             feedback.setProgress(100)
             reference = publish_manifest(result_dir, trusted_identity, manifest,
-                             warn=lambda message: _warn_processing(feedback, message))
+                             warn=lambda message: _warn_processing(feedback, message),
+                             inform=lambda message: _inform_publication(feedback, message))
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
                     'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json'),
                     'SHARED_MANIFEST_REFERENCE':json.dumps(reference) if reference is not None else ''}
@@ -222,7 +224,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                 record.write_text(json.dumps(finalize_run_record(failed),ensure_ascii=False,indent=2),encoding='utf-8')
                 publish_manifest(result_dir, trusted_identity, failed,
                                  failure_code(failed['status'], exc, post_process=post_process),
-                                 warn=lambda message: _warn_processing(feedback, message))
+                                 warn=lambda message: _warn_processing(feedback, message),
+                                 inform=lambda message: _inform_publication(feedback, message))
             except Exception as record_exc:
                 # The original exception still takes precedence, but the
                 # recording failure itself is logged, not silent (r4).
