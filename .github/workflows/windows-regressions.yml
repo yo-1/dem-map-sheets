@@ -40,6 +40,8 @@ jobs:
           print('Python:', sys.version, 'GDAL:', gdal.VersionInfo('--version'), flush=True)
           tests = [
             ('test_run_manifest', 'SharedManifestTests'),
+            ('test_diagnostic_save', 'DiagnosticSaveTests'),
+            ('test_explicit_mask_revival', 'ExplicitMaskRevival'),
             ('test_output_warnings', 'AllNoDataWarningTests'),
             ('test_safe_stop_cleanup', 'SafeStopCleanupTests.test_run_warns_of_retained_product_and_preserves_collision'),
             ('test_pdal_report_version', 'PdalReportVersionTests.test_windows_linux_las_laz_csv_reports_share_provenance_rule'),

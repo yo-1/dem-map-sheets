@@ -57,7 +57,7 @@ class ExplicitMaskRevival(unittest.TestCase):
                 'source_nodata':None,**kw}
         if expect_stop:
             with self.assertRaises(NoDataCollisionError):run(config,out,gdal,osr)
-            record=json.loads((out/'run.json').read_text())
+            record=json.loads((out/'run.json').read_text(encoding='utf-8'))
             self.assertEqual(record['status'],'failed')
             self.assertFalse((out/'02_merged_dem.tif').exists())
             return record
@@ -125,16 +125,11 @@ class ExplicitMaskRevival(unittest.TestCase):
         out=self.root/'locked-report-out'
         feedback=Mock()
         feedback.isCanceled.return_value=False
-        real_open=Path.open
-
-        def deny_report(item,*args,**kwargs):
-            if item.name=='input_report.json':
-                raise PermissionError('input report denied')
-            return real_open(item,*args,**kwargs)
+        from dem_map_sheets.engine import diagnostic_save
 
         config={**DEFAULTS,'input_type':'raster','inputs':[str(path)],'target_crs':'EPSG:6677',
                 'cell_size':1,'normalize_rasters':False}
-        with patch.object(Path,'open',deny_report):
+        with patch.object(diagnostic_save.os, 'fsync', side_effect=PermissionError('input report denied')):
             with self.assertRaises(NoDataCollisionError) as caught:
                 run(config,out,gdal,osr,feedback)
         record=json.loads((out/'run.json').read_text(encoding='utf-8'))
@@ -142,6 +137,32 @@ class ExplicitMaskRevival(unittest.TestCase):
         self.assertEqual(record['status'],'failed')
         self.assertFalse((out/'02_merged_dem.tif').exists())
         self.assertTrue(any('input report denied' in call.args[0] for call in feedback.pushWarning.call_args_list))
+        self.assertEqual(list((out / 'work').iterdir()), [])
+
+    def test_failed_terminal_diagnostic_does_not_replace_original_exception(self):
+        from dem_map_sheets.engine import input_sources
+        original_save = input_sources.save_snapshot
+        path = self.source('terminal-report')
+        out = self.root / 'terminal-report-out'
+        feedback = Mock()
+        feedback.isCanceled.return_value = False
+
+        def deny_terminal(directory, identity, report):
+            if report['status'] == 'failed':
+                raise PermissionError('terminal report denied')
+            original_save(directory, identity, report)
+
+        config = {**DEFAULTS, 'input_type': 'raster', 'inputs': [str(path)],
+                  'target_crs': 'EPSG:6677', 'cell_size': 1, 'normalize_rasters': True}
+        with patch.object(input_sources, 'save_snapshot', deny_terminal), patch.object(
+                input_sources, 'normalize', side_effect=RuntimeError('original raster error')):
+            with self.assertRaisesRegex(ValueError, 'original raster error'):
+                run(config, out, gdal, osr, feedback)
+        report = json.loads((out / 'work' / 'input_report.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['status'], 'running')
+        self.assertTrue(any('terminal report denied' in call.args[0]
+                            for call in feedback.pushWarning.call_args_list))
+
 
     def test_declared_nodata_headline_has_priority_across_inputs(self):
         revival=self.source('revival-first',external=True,per_band=True)

@@ -2,15 +2,20 @@
 import csv
 import errno
 import glob
-import json
 import math
 import os
 from pathlib import Path
 import stat
 import sys
+
 import time
 import zipfile
 import numpy as np
+try:
+    from .diagnostic_save import directory_identity, require_directory, save_snapshot
+except ImportError:
+    from diagnostic_save import directory_identity, require_directory, save_snapshot
+
 try:
     from ._constants import NODATA, DEFAULT_OUTPUT_NODATA, nodata_window
 except ImportError:
@@ -970,9 +975,8 @@ def _invalid_raster_reason(path,exc):
             f'単一バンドの標高データかを確認してください。GDAL詳細: {exc}')
 
 
-def _record_input_safety_stop(report, error, save, feedback):
-    """Keep diagnostic I/O from replacing the original safety stop."""
-    report.update(status='failed', error=str(error), failure_detail=error.detail)
+def _save_input_diagnostic(save, feedback):
+    """Keep diagnostic I/O from replacing a processing result or exception."""
     try:
         save()
     except Exception as record_error:
@@ -983,7 +987,21 @@ def _record_input_safety_stop(report, error, save, feedback):
                 return
         except Exception:
             pass
-        print(message, file=sys.stderr)
+        # stderr may use a legacy console encoding or itself be closed.
+        try:
+            print(message, file=sys.stderr)
+        except UnicodeEncodeError:
+            try:
+                print('Could not save input_report.json.', file=sys.stderr)
+            except (OSError, ValueError):
+                pass
+        except (OSError, ValueError):
+            pass
+
+
+def _record_input_safety_stop(report, error, save, feedback):
+    report.update(status='failed', error=str(error), failure_detail=error.detail)
+    _save_input_diagnostic(save, feedback)
 
 
 def prepare_inputs(c,work,gdal,osr,feedback=None):
@@ -997,12 +1015,16 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
         report={'mode':'raster_passthrough','ignored':[],
                 'skip_invalid_rasters':bool(c.get('skip_invalid_rasters',False))}
         kept=[];revivals=[]
+        directory = Path(work)
+        try:
+            parent_identity = directory_identity(directory.parent)
+        except OSError:
+            parent_identity = None
 
         def save_safety_report():
-            directory=Path(work)
+            require_directory(directory.parent, parent_identity)
             directory.mkdir(exist_ok=False)
-            with (directory/'input_report.json').open('x',encoding='utf-8') as stream:
-                json.dump(report,stream,ensure_ascii=False,indent=2)
+            save_snapshot(directory, directory_identity(directory), report)
 
         for path in c['inputs']:
             cancelled(feedback)
@@ -1079,8 +1101,13 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
     report={'status':'running','input_type':c['input_type'],'sources':[],
              'ignored':[], 'skip_invalid_rasters':c.get('skip_invalid_rasters', False),
             'vertical_reference':c['vertical_reference'],'vertical_conversion':False}
-    reportpath=work/'input_report.json'
-    def save():reportpath.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    diagnostic_identity = directory_identity(work)
+
+    def save_report():
+        save_snapshot(work, diagnostic_identity, report)
+
+    def save():
+        _save_input_diagnostic(save_report, feedback)
     save();outputs=[];ordinal=0
     notes=[]
     def fold_notes():
@@ -1314,7 +1341,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
     except BaseException as exc:
         fold_notes()
         if isinstance(exc,NoDataCollisionError):
-            _record_input_safety_stop(report,exc,save,feedback)
+            _record_input_safety_stop(report,exc,save_report,feedback)
         else:
             report.update(status='cancelled' if feedback is not None and feedback.isCanceled() else 'failed',error=str(exc));save()
         raise
