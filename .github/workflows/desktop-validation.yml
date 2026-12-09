@@ -29,6 +29,8 @@ jobs:
         shell: bash -el {0}
         run: |
           python - <<'PY'
+          import json
+          from pathlib import Path
           import subprocess
           import sys
 
@@ -50,5 +52,12 @@ jobs:
           runpy.run_path(sys.argv[1], run_name='__main__')
           """
           for entry in ('validation/qgis_processing_check.py', 'validation/qgis_settings_check.py'):
-              subprocess.run([sys.executable, '-c', script, entry], check=True, timeout=120)
+              result = subprocess.run([sys.executable, '-c', script, entry], timeout=120)
+              if result.returncode:
+                  for path in Path('validation/qgis_results').rglob('qgis_settings_results.json'):
+                      report = json.loads(path.read_text(encoding='utf-8'))
+                      for check in report['checks']:
+                          if check['status'] == 'failed':
+                              print(check['name'], check['traceback'], flush=True)
+                  raise SystemExit(result.returncode)
           PY
