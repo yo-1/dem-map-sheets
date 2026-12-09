@@ -239,7 +239,8 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
         def fake_run(config, output_dir, gdal, osr, feedback=None):
             self.assertTrue(config['_defer_shared_manifest'])
             out = Path(output_dir)
-            out.mkdir()
+            self.assertTrue(config['windows_private_publication'])
+            out.mkdir(mode=0o700)
             config['_result_dir_identity'] = dem_pipeline._identity(out)
             record = dict(status='completed', merged_dem=str(out / '02_merged_dem.tif'),
                           source_dems=[], output_nodata=-32768, work_retained='none',
@@ -252,6 +253,7 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
                 parent = Path(directory)
                 algo, params = _algorithm_and_params(parent, ['unused.csv'])
                 params['TERRAINRGB'] = True
+                params['WINDOWS_PRIVATE_PUBLICATION'] = True
 
                 def write_tiles(_dem, xyz, *args, **kwargs):
                     path = Path(xyz)
@@ -270,7 +272,7 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
                         processing_result = algo.processAlgorithm(params, QgsProcessingContext(), QgsProcessingFeedback())
                 root = self._only_result_dir(parent)
                 paths = list(root.glob('shared/*/run_manifest.json'))
-                if sys.platform != 'linux':
+                if sys.platform not in ('linux', 'win32'):
                     self.assertFalse(paths)
                     if not fail:
                         self.assertEqual(processing_result['SHARED_MANIFEST_REFERENCE'], '')
@@ -287,6 +289,8 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
                     self.assertEqual(processing_result['MANIFEST'], str(root / 'run.json'))
                     self.assertTrue(result['shareable'])
                     self.assertEqual(result['outputs'][0]['path'], '03_terrainrgb_xyz/xyz.json')
+                    from dem_map_sheets.engine.run_manifest import verify_publication
+                    self.assertEqual(verify_publication(root, receipt), result)
 
 
 if __name__ == '__main__':

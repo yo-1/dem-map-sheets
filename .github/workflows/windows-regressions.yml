@@ -8,6 +8,9 @@ on:
       - 'dem_map_sheets/engine/**'
       - 'dem_map_sheets/tests/test_pdal_report_version.py'
       - 'dem_map_sheets/tests/test_safe_stop_cleanup.py'
+      - 'dem_map_sheets/tests/test_algorithm_failure_record.py'
+      - 'dem_map_sheets/tests/test_run_manifest.py'
+      - 'dem_map_sheets/algorithm.py'
       - '.github/workflows/windows-regressions.yml'
   workflow_dispatch:
 jobs:
@@ -65,3 +68,31 @@ jobs:
           if failed:
               raise SystemExit('Windows regression failures: ' + ', '.join(failed))
           PY
+
+  windows-qgis-publication:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QGIS LTR
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'qgis-ltr.msi'
+          curl.exe --fail --location --retry 3 --output "$installer" https://download.qgis.org/downloads/QGIS-OSGeo4W-3.44.15-1.msi
+          if ($LASTEXITCODE -ne 0) { throw 'QGIS download failed' }
+          $install = Start-Process msiexec.exe -ArgumentList @('/i', "`"$installer`"", '/qn', '/norestart') -Wait -PassThru
+          if ($install.ExitCode -notin 0, 3010) { throw "QGIS installer exit $($install.ExitCode)" }
+      - name: Verify QGIS publication and failure recording
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $roots = Get-ChildItem "$env:ProgramFiles" -Directory -Filter 'QGIS*'
+          $launcher = $roots | ForEach-Object {
+            Get-ChildItem (Join-Path $_.FullName 'bin') -Filter 'python-qgis*.bat'
+          } | Select-Object -First 1
+          if (-not $launcher) { throw 'QGIS Python launcher was not installed' }
+          & $launcher.FullName -c "from qgis.core import Qgis; print(Qgis.QGIS_VERSION); assert Qgis.QGIS_VERSION.startswith('3.44.')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $launcher.FullName -m unittest -v dem_map_sheets.tests.test_algorithm_failure_record
+          exit $LASTEXITCODE

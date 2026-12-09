@@ -331,7 +331,8 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
             publish_manifest(out, config.get('_result_dir_identity'), record,
                              failure_code(record['status'], exc),
                              warn=lambda message: _warn_processing(feedback, message),
-                             inform=lambda message: _inform_publication(feedback, message))
+                             inform=lambda message: _inform_publication(feedback, message),
+                             windows_private=config.get('windows_private_publication') is True)
     except Exception as record_exc:
         # Recording must never mask the original error; leave a
         # trace on stderr and let the original exception propagate.
@@ -716,7 +717,9 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     except ValueError as exc:
         raise ValueError('Invalid target_crs: '+str(c['target_crs'])
             +'（対象CRSが解釈できません。有効なCRS（例：EPSG:6677）を指定してください）') from exc
-    out=Path(output_dir);out.mkdir(mode=0o700 if os.name=='nt' else 0o777,parents=True,exist_ok=False)
+    out=Path(output_dir)
+    private_windows = os.name == 'nt' and c.get('windows_private_publication') is True
+    out.mkdir(mode=0o700 if private_windows else 0o777,parents=True,exist_ok=False)
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
     owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
     _mark_directory(out,owned);_mark_directory(source_dir,owned)
@@ -809,7 +812,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     if not config.get('_defer_shared_manifest'):
         reference = publish_manifest(out, config['_result_dir_identity'], manifest,
                                      warn=lambda message: _warn_processing(feedback, message),
-                                     inform=lambda message: _inform_publication(feedback, message))
+                                     inform=lambda message: _inform_publication(feedback, message),
+                             windows_private=config.get('windows_private_publication') is True)
     else:
         reference = None
     return manifest, reference

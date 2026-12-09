@@ -101,6 +101,10 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterNumber.Type.Double,-9999.0))
         self.addParameter(QgsProcessingParameterBoolean('SKIP_INVALID','読み込めない入力ラスターを警告してスキップする',False))
         self.addParameter(QgsProcessingParameterBoolean('KEEP_WORK','中間変換ファイルを残す',False))
+        self.addParameter(QgsProcessingParameterBoolean(
+            'WINDOWS_PRIVATE_PUBLICATION',
+            '共有用 manifest を作成し、結果フォルダーへのアクセスを制限する（Windows のみ）',
+            defaultValue=False))
         self.addParameter(QgsProcessingParameterFolderDestination('OUTPUT','出力先の親フォルダー'))
         self.addOutput(QgsProcessingOutputRasterLayer('MERGED_DEM','結合GeoTIFF DEM'))
         self.addOutput(QgsProcessingOutputFolder('SOURCE_DEMS','入力別GeoTIFF DEM'))
@@ -167,7 +171,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             priority_metadata=self.parameterAsFile(parameters,'PRIORITY_METADATA',context),
             max_priority_sheets=self.parameterAsInt(parameters,'PRIORITY_MAX_SHEETS',context),
             skip_invalid_rasters=self.parameterAsBool(parameters,'SKIP_INVALID',context),
-            keep_work=self.parameterAsBool(parameters,'KEEP_WORK',context))
+            keep_work=self.parameterAsBool(parameters,'KEEP_WORK',context),
+            windows_private_publication=self.parameterAsBool(parameters,'WINDOWS_PRIVATE_PUBLICATION',context))
         grid_ref=self.parameterAsEnum(parameters,'FOREST_GRID_REF',context)
         if grid_ref in (1,2):
             c['forest_grid_coordinate_reference']=['center','upper_left'][grid_ref-1]
@@ -199,7 +204,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             feedback.setProgress(100)
             reference = publish_manifest(result_dir, trusted_identity, manifest,
                              warn=lambda message: _warn_processing(feedback, message),
-                             inform=lambda message: _inform_publication(feedback, message))
+                             inform=lambda message: _inform_publication(feedback, message),
+                             windows_private=c['windows_private_publication'])
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
                     'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json'),
                     'SHARED_MANIFEST_REFERENCE':json.dumps(reference) if reference is not None else ''}
@@ -225,7 +231,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                 publish_manifest(result_dir, trusted_identity, failed,
                                  failure_code(failed['status'], exc, post_process=post_process),
                                  warn=lambda message: _warn_processing(feedback, message),
-                                 inform=lambda message: _inform_publication(feedback, message))
+                                 inform=lambda message: _inform_publication(feedback, message),
+                             windows_private=c['windows_private_publication'])
             except Exception as record_exc:
                 # The original exception still takes precedence, but the
                 # recording failure itself is logged, not silent (r4).

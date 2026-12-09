@@ -59,6 +59,34 @@ class SharedManifestTests(unittest.TestCase):
         self.assertIn('旧固定名 run_manifest.json は共有証跡として無効', notices[0])
         self.assertEqual(legacy.read_text(encoding='utf-8'), '{"shareable": true}')
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows ACL inheritance')
+    def test_windows_default_inherits_acl_and_private_is_explicit(self):
+        from subprocess import run as subprocess_run
+        from dem_map_sheets.engine import dem_pipeline
+        from dem_map_sheets.tests.test_run_provenance_hash import ProvenanceRunTests, gdal, osr
+
+        fixture = ProvenanceRunTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        # Add an inheritable read ACE to make default inheritance observable.
+        subprocess_run(['icacls', str(fixture.root), '/grant', '*S-1-1-0:(OI)(CI)(RX)'],
+                       check=True, capture_output=True)
+        normal = fixture.root / 'normal'
+        record, reference = dem_pipeline.run_with_publication(
+            fixture._cfg([fixture.a]), normal, gdal, osr)
+        self.assertEqual(record['status'], 'completed')
+        self.assertIsNone(reference)
+        self.assertFalse((normal / 'shared').exists())
+        with self.assertRaisesRegex(OSError, '私有 ACL|利用者専用 ACL'):
+            shared.windows.require_private_root(normal)
+
+        private = fixture.root / 'private'
+        config = dict(fixture._cfg([fixture.a]), windows_private_publication=True)
+        record, reference = dem_pipeline.run_with_publication(config, private, gdal, osr)
+        self.assertEqual(record['status'], 'completed')
+        self.assertIsNotNone(reference)
+        self.assertTrue(shared.verify_publication(private, reference)['shareable'])
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows publication backend')
     def test_windows_product_publication_and_verification(self):
         artifact = self.root / '02_merged_dem.tif'
@@ -277,6 +305,8 @@ class SharedManifestTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         out = fixture.root / 'api'
         config = fixture._cfg([fixture.a])
+        if sys.platform == 'win32':
+            config['windows_private_publication'] = True
         internal, reference = dem_pipeline.run_with_publication(config, out, gdal, osr)
         self.assertEqual(internal['status'], 'completed')
         self.assertEqual(json.loads((out / 'run.json').read_text(encoding='utf-8')), internal)

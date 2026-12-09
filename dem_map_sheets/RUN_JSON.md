@@ -86,7 +86,12 @@ work_retained_bytes, outputs_present`。
   `not_evaluated` です。失敗コードは `input_mask_revival`、`nodata_collision`、
   `input_not_found`、`post_process_failed`、`cancelled`、`unknown` の固定値です。
 - Linux は ext4・tmpfs 上で記述子拘束と匿名ファイルの原子的確定を使います。
-  Windows は利用者専用 ACL のローカル NTFS ルートに限定し、同期した一時ファイルを
+  Windows の通常実行では従来の出力 ACL 継承を維持し、共有参照は発行しません。
+  明示的に選ぶには QGIS の「共有用 manifest を作成し、結果フォルダーへのアクセスを制限する
+  （Windows のみ）」を有効にするか、エンジン設定に `windows_private_publication=True` を
+  指定します。この場合は新しい結果フォルダーのアクセスを所有者・SYSTEM・管理者に制限します。
+  別アカウント、サービスまたは同期ツールのアクセスが必要な場合は通常実行を使用してください。
+  Windows の公開先は私有 ACL のローカル NTFS に限定し、同期した一時ファイルを
   既存名を上書きしない改名で確定します。UNC、再解析ポイント、所有確認や操作が
   拒否された共有先では参照を返しません。内部処理結果は保持します。
   Windows で第三者が処理と同時にパスを差し替える場合の完全な保証は Issue #57 の範囲です。

@@ -273,6 +273,9 @@ def print_publication_notice(message):
     try:
         print(message)
     except UnicodeEncodeError:
+        if message == WINDOWS_OPT_IN_NOTICE:
+            print('Windows shared manifest is disabled. Normal output access is preserved.')
+            return
         if message == windows.SCOPE_NOTICE:
             print('Windows shared manifests require private local NTFS. Concurrent third-party '
                   'path replacement protection is tracked in Issue #57.')
@@ -285,8 +288,18 @@ def _windows_enabled():
     return sys.platform == 'win32' and os.name == 'nt'
 
 
-def publish_manifest(out, identity, record, code=None, *, warn, inform=print_publication_notice):
+WINDOWS_OPT_IN_NOTICE = ('Windows の共有用 manifest を作成していません。'
+                         '通常の出力アクセス権を維持しています。'
+                         '生成するには Windows 専用の共有オプションを有効にしてください。')
+
+
+def publish_manifest(out, identity, record, code=None, *, warn,
+                     inform=print_publication_notice, windows_private=True):
     """Return a success-only reference for this run's verified publication."""
+    if _windows_enabled() and not windows_private:
+        if record.get('status') == 'completed':
+            inform(WINDOWS_OPT_IN_NOTICE)
+        return None
     if not _windows_enabled() and (sys.platform != 'linux' or not hasattr(os, 'O_TMPFILE')):
         inform('この環境では共有出力を利用できません。今回の共有参照はありません。'
                '旧固定名 run_manifest.json は共有証跡として無効です。')
