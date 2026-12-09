@@ -76,7 +76,10 @@ class ExplicitMaskRevival(unittest.TestCase):
                     self.assertEqual(entry['count_kind'],'potential_input_risk_cells')
                     self.assertEqual(entry['count'],1)
                     self.assertEqual((entry['positions'][0]['row'],entry['positions'][0]['col']),(5,3))
-                    self.assertTrue(entry['gdal_version'])
+                    self.assertEqual(entry['gdal_version'], gdal.VersionInfo('--version'))
+                    version = entry['gdal_version'].removeprefix('GDAL ')
+                    self.assertIn(f'; GDAL {version}.', record['error'])
+                    self.assertNotIn('GDAL GDAL ', record['error'])
                     self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),before)
 
     def test_external_band_mask_stops_for_all_prepare_and_priority_modes(self):

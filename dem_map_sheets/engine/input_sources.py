@@ -914,6 +914,7 @@ def input_mask_collision_error(source, declared_nodata, cells, entries=None):
 def mask_revival_error(first, entries):
     """Report input-side risk even when an output or another DEM hides it."""
     positions=first.get('positions',[])
+    version = first['gdal_version'].removeprefix('GDAL ')
     where=', '.join(f"({p['row']},{p['col']})" for p in positions[:3])
     error=NoDataCollisionError(
         f"入力「{first['source']}」の明示マスクで無効（mask=0）とされたセルのうち、"
@@ -921,7 +922,7 @@ def mask_revival_error(first, entries):
         f"位置例: {where}。元データのマスクとNoData定義を確認してください。"
         "出力で実際に復活した件数ではなく潜在的リスク件数です。処理を停止しました。 "
         f"(Explicit mask=0 cells numerically valid under GDAL NoData: {first['count']} "
-        f"potential input risk cell(s) in {first['source']}; GDAL {first['gdal_version']}. "
+        f"potential input risk cell(s) in {first['source']}; GDAL {version}. "
         "Processing stopped; this does not claim actual output revival.)")
     error.detail=[dict(e) for e in entries]
     return error
