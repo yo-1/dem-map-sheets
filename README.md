@@ -2,7 +2,7 @@
 
 QGIS 3.44〜3.99向けのDEM作成・統合・TerrainRGB XYZプラグイン。GPL-3.0-only。
 
-現在版：0.2.1。配布ZIPは GitHub Release v0.2.1 に添付されています。
+現在版：0.3.0。配布ZIPは GitHub Release v0.3.0（https://github.com/yo-1/dem-map-sheets/releases/tag/v0.3.0）に添付され、QGIS公式プラグインリポジトリでも公開されています。
 
 操作説明は dem_map_sheets/README.md、検証状況は validation/TEST_RECORD.md を参照してください。
 
