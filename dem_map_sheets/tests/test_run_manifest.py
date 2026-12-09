@@ -109,13 +109,71 @@ class SharedManifestTests(unittest.TestCase):
                 with self.subTest(directory=directory.name):
                     with self.assertRaises(PermissionError):
                         directory.rename(directory.with_name(directory.name + '-moved'))
-            temp = generation / 'temporary'
-            published = generation / 'manifest'
-            with temp.open('xb') as stream:
-                stream.write(b'probe')
-            temp.rename(published)
-            self.assertEqual(published.read_bytes(), b'probe')
+            self._probe_relative_windows_publish(handle)
+            self.assertEqual((generation / 'manifest').read_bytes(), b'probe')
         generation.rename(generation.with_name('released'))
+
+    def _probe_relative_windows_publish(self, parent):
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        class UnicodeString(c.Structure):
+            _fields_ = [('Length', w.USHORT), ('MaximumLength', w.USHORT),
+                        ('Buffer', w.LPWSTR)]
+
+        class ObjectAttributes(c.Structure):
+            _fields_ = [('Length', w.ULONG), ('RootDirectory', w.HANDLE),
+                        ('ObjectName', c.POINTER(UnicodeString)), ('Attributes', w.ULONG),
+                        ('SecurityDescriptor', w.LPVOID), ('SecurityQualityOfService', w.LPVOID)]
+
+        class IoStatus(c.Structure):
+            _fields_ = [('StatusOrPointer', c.c_void_p), ('Information', c.c_size_t)]
+
+        class RenameInformation(c.Structure):
+            _fields_ = [('ReplaceIfExists', c.c_ubyte), ('RootDirectory', w.HANDLE),
+                        ('FileNameLength', w.ULONG), ('FileName', w.WCHAR * 8)]
+
+        ntdll = c.WinDLL('ntdll')
+        kernel = c.WinDLL('kernel32', use_last_error=True)
+        create = ntdll.NtCreateFile
+        create.argtypes = [c.POINTER(w.HANDLE), w.ULONG, c.POINTER(ObjectAttributes),
+                           c.POINTER(IoStatus), w.LPVOID, w.ULONG, w.ULONG,
+                           w.ULONG, w.ULONG, w.LPVOID, w.ULONG]
+        create.restype = w.LONG
+        rename = ntdll.NtSetInformationFile
+        rename.argtypes = [w.HANDLE, c.POINTER(IoStatus), w.LPVOID, w.ULONG, w.ULONG]
+        rename.restype = w.LONG
+        kernel.WriteFile.argtypes = [w.HANDLE, w.LPVOID, w.DWORD, c.POINTER(w.DWORD), w.LPVOID]
+        kernel.WriteFile.restype = w.BOOL
+        kernel.FlushFileBuffers.argtypes = [w.HANDLE]
+        kernel.FlushFileBuffers.restype = w.BOOL
+        kernel.CloseHandle.argtypes = [w.HANDLE]
+        kernel.CloseHandle.restype = w.BOOL
+
+        source = 'temporary'
+        buffer = c.create_unicode_buffer(source)
+        length = len(source.encode('utf-16-le'))
+        name = UnicodeString(length, c.sizeof(buffer), c.cast(buffer, w.LPWSTR))
+        attributes = ObjectAttributes(c.sizeof(ObjectAttributes), parent, c.pointer(name), 0x40)
+        status_block = IoStatus()
+        file_handle = w.HANDLE()
+        # GENERIC_WRITE | DELETE | SYNCHRONIZE; exclusive FILE_CREATE; no reparse traversal.
+        status = create(c.byref(file_handle), 0x40110000, c.byref(attributes),
+                        c.byref(status_block), None, 0x80, 0, 2, 0x00200060, None, 0)
+        self.assertEqual(status, 0, f'NtCreateFile: 0x{status & 0xffffffff:08x}')
+        try:
+            written = w.DWORD()
+            self.assertTrue(kernel.WriteFile(file_handle, c.create_string_buffer(b'probe'), 5, c.byref(written), None))
+            self.assertEqual(written.value, 5)
+            self.assertTrue(kernel.FlushFileBuffers(file_handle))
+            dest = 'manifest'
+            length = len(dest.encode('utf-16-le'))
+            info = RenameInformation(0, parent, length, dest)
+            status = rename(file_handle, c.byref(status_block), c.byref(info),
+                            RenameInformation.FileName.offset + length, 10)
+            self.assertEqual(status, 0, f'FileRenameInformation: 0x{status & 0xffffffff:08x}')
+        finally:
+            kernel.CloseHandle(file_handle)
 
     def test_legacy_manifest_retained_without_a_reference(self):
         self.require_supported()
