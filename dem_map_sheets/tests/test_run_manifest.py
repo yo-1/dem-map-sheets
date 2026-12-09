@@ -55,6 +55,64 @@ class SharedManifestTests(unittest.TestCase):
         self.assertTrue(self.warnings)
         self.assertEqual(legacy.read_text(encoding='utf-8'), '{"shareable": true}')
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows filesystem API required')
+    def test_windows_directory_handles_prevent_moves_during_publication_probe(self):
+        # Pilot only: keep the product backend disabled until independently verified.
+        import ctypes
+        from contextlib import ExitStack
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        invalid = ctypes.c_void_p(-1).value
+        ancestor = self.root / 'ancestor'
+        owner = ancestor / 'result'
+        generation = owner / 'generation'
+        generation.mkdir(parents=True)
+        volume = generation.anchor
+        drive_type = kernel.GetDriveTypeW
+        drive_type.argtypes = [wintypes.LPCWSTR]
+        drive_type.restype = wintypes.UINT
+        if drive_type(volume) != 3:
+            self.skipTest('probe requires a fixed local drive')
+
+        with ExitStack() as locks:
+            for directory in [*reversed(generation.parents), generation]:
+                if directory.lstat().st_file_attributes & 0x400:
+                    self.skipTest('probe path contains a reparse point')
+                # FILE_READ_ATTRIBUTES, share read/write only, OPEN_EXISTING,
+                # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+                handle = create(str(directory), 0x80, 3, None, 3, 0x02200000, None)
+                if handle == invalid:
+                    self.skipTest(f'directory handle unavailable: {ctypes.get_last_error()}')
+                locks.callback(close, handle)
+            fs_name = ctypes.create_unicode_buffer(32)
+            volume_info = kernel.GetVolumeInformationByHandleW
+            volume_info.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD,
+                                    wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID,
+                                    wintypes.LPWSTR, wintypes.DWORD]
+            volume_info.restype = wintypes.BOOL
+            if not volume_info(handle, None, 0, None, None, None, fs_name, len(fs_name)):
+                self.skipTest(f'volume identity unavailable: {ctypes.get_last_error()}')
+            self.assertEqual(fs_name.value, 'NTFS')
+            for directory in (ancestor, owner, generation):
+                with self.subTest(directory=directory.name):
+                    with self.assertRaises(PermissionError):
+                        directory.rename(directory.with_name(directory.name + '-moved'))
+            temp = generation / 'temporary'
+            published = generation / 'manifest'
+            with temp.open('xb') as stream:
+                stream.write(b'probe')
+            temp.rename(published)
+            self.assertEqual(published.read_bytes(), b'probe')
+        generation.rename(generation.with_name('released'))
+
     def test_legacy_manifest_retained_without_a_reference(self):
         self.require_supported()
         legacy = self.root / shared.MANIFEST_NAME
