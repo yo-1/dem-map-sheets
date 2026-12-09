@@ -13,7 +13,6 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONPATH: ${{ github.workspace }}
-      XDG_DATA_HOME: ${{ runner.temp }}/dem-map-sheets-validation
     steps:
       - uses: actions/checkout@v4
       - uses: mamba-org/setup-micromamba@v2
@@ -25,6 +24,8 @@ jobs:
           init-shell: bash
           cache-environment: true
       - name: Run both validation entries in separate QGIS processes
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/dem-map-sheets-validation
         shell: bash -el {0}
         run: |
           python - <<'PY'
