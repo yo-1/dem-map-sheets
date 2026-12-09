@@ -1,0 +1,53 @@
+name: QGIS Desktop validation (headless)
+
+on:
+  pull_request:
+    paths:
+      - 'validation/qgis_processing_check.py'
+      - 'validation/qgis_settings_check.py'
+      - '.github/workflows/desktop-validation.yml'
+
+jobs:
+  desktop-validation:
+    runs-on: ubuntu-24.04
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONPATH: ${{ github.workspace }}
+      XDG_DATA_HOME: ${{ runner.temp }}/dem-map-sheets-validation
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: demmap-desktop-validation
+          create-args: >-
+            python=3.12
+            qgis=3.44.*
+          init-shell: bash
+          cache-environment: true
+      - name: Run both validation entries in separate QGIS processes
+        shell: bash -el {0}
+        run: |
+          python - <<'PY'
+          import subprocess
+          import sys
+
+          script = r"""
+          from pathlib import Path
+          import runpy
+          import sys
+          from qgis.core import QgsApplication, Qgis
+          from dem_map_sheets.provider import DEMMapSheetsProvider
+
+          app = QgsApplication([], False)
+          app.initQgis()
+          assert Qgis.QGIS_VERSION.startswith('3.44.')
+          sys.path.append(str(Path(QgsApplication.pkgDataPath()) / 'python' / 'plugins'))
+          from processing.core.Processing import Processing
+          Processing.initialize()
+          provider = DEMMapSheetsProvider()
+          assert app.processingRegistry().addProvider(provider)
+          runpy.run_path(sys.argv[1], run_name='__main__')
+          """
+          for entry in ('validation/qgis_processing_check.py', 'validation/qgis_settings_check.py'):
+              subprocess.run([sys.executable, '-c', script, entry], check=True, timeout=120)
+          PY
