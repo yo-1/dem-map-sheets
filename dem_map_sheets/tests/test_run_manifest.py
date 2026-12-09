@@ -23,7 +23,7 @@ class SharedManifestTests(unittest.TestCase):
 
     def fresh(self, name):
         root = self.base / name
-        root.mkdir()
+        root.mkdir(mode=0o700)
         (root / 'run.json').write_text('private original', encoding='utf-8')
         return root
 
@@ -46,7 +46,7 @@ class SharedManifestTests(unittest.TestCase):
         legacy.write_text('{"shareable": true}', encoding='utf-8')
         identity = self.root.stat()
         notices = []
-        with mock.patch.object(shared.sys, 'platform', 'win32'), mock.patch.object(
+        with mock.patch.object(shared.sys, 'platform', 'unsupported'), mock.patch.object(
                 shared, '_directory') as directory:
             result = shared.publish_manifest(
                 self.root, (identity.st_dev, identity.st_ino), self.complete(),
@@ -58,6 +58,35 @@ class SharedManifestTests(unittest.TestCase):
         self.assertIn('今回の共有参照はありません', notices[0])
         self.assertIn('旧固定名 run_manifest.json は共有証跡として無効', notices[0])
         self.assertEqual(legacy.read_text(encoding='utf-8'), '{"shareable": true}')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows publication backend')
+    def test_windows_product_publication_and_verification(self):
+        artifact = self.root / '02_merged_dem.tif'
+        artifact.write_bytes(b'good')
+        record = self.complete([{'path': artifact.name, 'bytes': 4,
+                                 'sha256': hashlib.sha256(b'good').hexdigest()}])
+        reference = self.publish(record)
+        self.assertIsNotNone(reference, self.warnings)
+        self.assertEqual(self.warnings, [])
+        self.assertTrue(shared.verify_publication(self.root, reference)['shareable'])
+        self.assertIsNone(self.publish(record))
+        self.assertTrue(self.warnings)
+        self.assertTrue(shared.verify_publication(self.root, reference)['shareable'])
+        self.assertEqual((self.root / 'run.json').read_text(), 'private original')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows publication backend')
+    def test_windows_legacy_and_rename_denial_leave_no_reference(self):
+        legacy = self.root / shared.MANIFEST_NAME
+        legacy.write_bytes(b'old')
+        self.assertIsNone(self.publish(self.complete()))
+        self.assertIn('旧 run_manifest.json', self.warnings[-1])
+        self.assertEqual(legacy.read_bytes(), b'old')
+        legacy.unlink()
+        with mock.patch.object(shared.windows.os, 'rename', side_effect=PermissionError('denied')):
+            self.assertIsNone(self.publish(self.complete()))
+        self.assertIn('denied', self.warnings[-1])
+        self.assertEqual(list((self.root / 'shared').glob('*/*')), [])
+        self.assertEqual((self.root / 'run.json').read_text(), 'private original')
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows filesystem API required')
     def test_windows_directory_handles_prevent_moves_during_publication_probe(self):

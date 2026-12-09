@@ -716,7 +716,7 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     except ValueError as exc:
         raise ValueError('Invalid target_crs: '+str(c['target_crs'])
             +'（対象CRSが解釈できません。有効なCRS（例：EPSG:6677）を指定してください）') from exc
-    out=Path(output_dir);out.mkdir(parents=True,exist_ok=False)
+    out=Path(output_dir);out.mkdir(mode=0o700 if os.name=='nt' else 0o777,parents=True,exist_ok=False)
     work=out/'work';source_dir=out/'01_source_dem';source_dir.mkdir()
     owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
     _mark_directory(out,owned);_mark_directory(source_dir,owned)

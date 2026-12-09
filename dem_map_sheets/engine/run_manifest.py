@@ -10,6 +10,7 @@ import secrets
 import stat
 import sys
 
+from . import _windows_manifest as windows
 from .input_sources import InputNotFoundError, NoDataCollisionError
 
 MANIFEST_NAME = 'run_manifest.json'
@@ -58,6 +59,12 @@ def _matches(pattern, value):
 
 @contextmanager
 def _directory(name, parent=None):
+    if isinstance(parent, Path):
+        path = parent / name
+        if not stat.S_ISDIR(windows.ordinary_info(path).st_mode):
+            raise OSError('共有フォルダーの種別を確認できません')
+        yield path
+        return
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         yield fd
@@ -65,7 +72,13 @@ def _directory(name, parent=None):
         os.close(fd)
 
 
+def _directory_info(fd):
+    return windows.ordinary_info(fd) if isinstance(fd, Path) else os.fstat(fd)
+
+
 def _mount(fd):
+    if isinstance(fd, Path):
+        return _directory_info(fd).st_dev
     with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as stream:
         for line in stream:
             if line.startswith('mnt_id:'):
@@ -85,6 +98,12 @@ def _local_filesystem(fd):
 
 @contextmanager
 def _owned_root(root, identity=None):
+    if _windows_enabled():
+        info = windows.root_volume(root)
+        if identity is not None and (info.st_dev, info.st_ino) != identity:
+            raise OSError('出力フォルダーが置き換えられました')
+        yield root, info.st_dev
+        return
     if sys.platform != 'linux' or not hasattr(os, 'O_TMPFILE'):
         raise OSError('この環境の安全な共有ファイル操作は検証されていません')
     if '..' in root.parts:
@@ -104,6 +123,8 @@ def _signature(info):
 
 
 def _named_stat(fd, name):
+    if isinstance(fd, Path):
+        return windows.ordinary_info(fd / name)
     return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
@@ -111,8 +132,12 @@ def _read_verified(fd, name, size, digest, mount, *, collect=False):
     before = _named_stat(fd, name)
     if not stat.S_ISREG(before.st_mode):
         raise OSError('共有ファイルの種別を確認できません')
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as stream:
+    if isinstance(fd, Path):
+        stream = (fd / name).open('rb')
+    else:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        stream = os.fdopen(os.open(name, flags, dir_fd=fd), 'rb')
+    with stream:
         opened = os.fstat(stream.fileno())
         if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or
                 opened.st_size != size or not os.path.samestat(before, opened) or
@@ -140,7 +165,7 @@ def _verify_output(name, size, digest, descriptor, mount):
         if _mount(child) != mount:
             raise OSError('成果物が別のマウントにあります')
         _read_verified(child, components[1], size, digest, mount)
-        if not os.path.samestat(os.fstat(child), _named_stat(descriptor, components[0])):
+        if not os.path.samestat(_directory_info(child), _named_stat(descriptor, components[0])):
             raise OSError('成果物のフォルダーが置き換えられました')
 
 
@@ -210,17 +235,24 @@ def _generation_path(run_id):
 
 @contextmanager
 def _new_private_directory(name, parent, mount):
-    os.mkdir(name, 0o700, dir_fd=parent)
+    if isinstance(parent, Path):
+        (parent / name).mkdir(mode=0o700)
+    else:
+        os.mkdir(name, 0o700, dir_fd=parent)
     expected = _named_stat(parent, name)
     with _directory(name, parent) as fd:
-        info = os.fstat(fd)
+        info = _directory_info(fd)
         if (not os.path.samestat(expected, info) or _mount(fd) != mount
-                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                or (not isinstance(fd, Path) and
+                    (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
             raise OSError('共有フォルダーの所有を確認できません')
         yield fd
 
 
 def _commit_generation(fd, payload):
+    if isinstance(fd, Path):
+        windows.commit_generation(fd, MANIFEST_NAME, payload)
+        return
     # Publish the same anonymous inode whose contents were written.
     # linkat through the kernel's fd alias is non-overwriting.
     flags = os.O_WRONLY | os.O_TMPFILE
@@ -240,9 +272,13 @@ def print_publication_notice(message):
               'Legacy run_manifest.json is not valid publication evidence.')
 
 
+def _windows_enabled():
+    return sys.platform == 'win32' and os.name == 'nt'
+
+
 def publish_manifest(out, identity, record, code=None, *, warn, inform=print_publication_notice):
     """Return a success-only reference for this run's verified publication."""
-    if sys.platform != 'linux' or not hasattr(os, 'O_TMPFILE'):
+    if not _windows_enabled() and (sys.platform != 'linux' or not hasattr(os, 'O_TMPFILE')):
         inform('この環境では共有出力を利用できません。今回の共有参照はありません。'
                '旧固定名 run_manifest.json は共有証跡として無効です。')
         return None
@@ -252,8 +288,9 @@ def publish_manifest(out, identity, record, code=None, *, warn, inform=print_pub
             raise OSError('出力フォルダーの所有を確認できません')
         with _owned_root(root, identity) as (fd, mount):
             _reject_legacy(fd)
-            root_info = os.fstat(fd)
-            if root_info.st_uid != os.geteuid() or root_info.st_mode & 0o022:
+            root_info = _directory_info(fd)
+            if (not isinstance(fd, Path) and
+                    (root_info.st_uid != os.geteuid() or root_info.st_mode & 0o022)):
                 raise OSError('出力フォルダーの書込み権限を安全と判断できません')
             if not stat.S_ISREG(_named_stat(fd, 'run.json').st_mode):
                 raise OSError('内部記録の種別を確認できません')
@@ -273,11 +310,13 @@ def publish_manifest(out, identity, record, code=None, *, warn, inform=print_pub
                     with _owned_root(root, identity) as (current, current_mount):
                         _reject_legacy(current)
                         if (current_mount != mount or
-                                not os.path.samestat(os.fstat(shared), _named_stat(current, 'shared')) or
-                                not os.path.samestat(os.fstat(generation), _named_stat(shared, run_id))):
+                                not os.path.samestat(_directory_info(shared), _named_stat(current, 'shared')) or
+                                not os.path.samestat(_directory_info(generation), _named_stat(shared, run_id))):
                             raise OSError('共有フォルダーが置き換えられました')
                         _read_verified(generation, MANIFEST_NAME, len(payload), digest, mount)
             if data['shareable']:
+                if isinstance(fd, Path):
+                    inform(windows.SCOPE_NOTICE)
                 return {'run_id': run_id, 'path': _generation_path(run_id),
                         'sha256': digest, 'bytes': len(payload)}
     except (OSError, TypeError, ValueError, OverflowError, AttributeError) as exc:
@@ -311,12 +350,12 @@ def verify_publication(out, reference):
                         or not _matches(r'[0-9a-f]{64}', output_digest)):
                     raise ValueError('invalid shared artifact reference')
                 _verify_output(name, output_size, output_digest, fd, mount)
-            info = os.fstat(fd)
+            info = _directory_info(fd)
             with _owned_root(Path(out).absolute(), (info.st_dev, info.st_ino)) as (current, current_mount):
                 _reject_legacy(current)
                 if (current_mount != mount
-                        or not os.path.samestat(os.fstat(shared), _named_stat(current, 'shared'))
-                        or not os.path.samestat(os.fstat(generation), _named_stat(shared, run_id))):
+                        or not os.path.samestat(_directory_info(shared), _named_stat(current, 'shared'))
+                        or not os.path.samestat(_directory_info(generation), _named_stat(shared, run_id))):
                     raise OSError('共有フォルダーが置き換えられました')
                 _read_verified(generation, MANIFEST_NAME, size, digest, mount)
         return data
