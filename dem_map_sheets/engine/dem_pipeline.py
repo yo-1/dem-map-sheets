@@ -13,6 +13,7 @@ from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, No
 from .map_sheets import intersecting_sheets, dimensions
 from .run_record import finalize_run_record
 from .run_manifest import failure_code, publish_manifest
+from .progress import warn_processing as _warn_processing
 from .provenance import build_failure_provenance, build_success_provenance
 
 
@@ -244,17 +245,6 @@ def prune_work_after_failure(work,keep_suffixes=('.log','.stderr','.stdout','.js
             else:path.unlink();removed+=size
         except OSError:pass
     return removed,retained
-
-
-def _warn_processing(feedback, message):
-    """Report diagnostics without masking the processing exception."""
-    try:
-        if feedback is not None and hasattr(feedback, 'pushWarning'):
-            feedback.pushWarning(message)
-            return
-    except Exception:
-        pass
-    print(message, file=sys.stderr)
 
 
 def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,cleanup=None,owned=None):

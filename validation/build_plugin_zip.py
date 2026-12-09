@@ -2,7 +2,7 @@
 
     python validation/build_plugin_zip.py --commit HEAD --out OUTDIR [--name NAME.zip]
 
-The archive holds every file git tracks under dem_map_sheets/ at that commit
+The archive holds tracked files under dem_map_sheets/ at that commit, excluding repository tests
 (top-level folder dem_map_sheets/, as QGIS expects), read from the commit
 itself (not the working tree), sorted by path, with the commit's timestamp,
 fixed permissions and DEFLATE level 6, so the same commit always yields the
@@ -39,7 +39,7 @@ def main():
     when = int(git('show', '-s', '--format=%ct', sha).decode().strip())
     stamp = time.gmtime(max(when, 315532800))[:6]  # ZIP cannot hold dates before 1980
     names = sorted(n for n in git('ls-tree', '-r', '--name-only', '-z', sha, '--', 'dem_map_sheets')
-                   .decode('utf-8').split('\0') if n)
+                   .decode('utf-8').split('\0') if n and not n.startswith('dem_map_sheets/tests/'))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     zip_path = out / (args.name or f'DEM_Map_Sheets_QGIS_{sha[:7]}.zip')

@@ -6,15 +6,16 @@ import math
 import os
 from pathlib import Path
 import stat
-import sys
 
 import time
 import zipfile
 import numpy as np
 try:
     from .diagnostic_save import directory_identity, require_directory, save_snapshot
+    from .progress import warn_processing
 except ImportError:
     from diagnostic_save import directory_identity, require_directory, save_snapshot
+    from progress import warn_processing
 
 try:
     from ._constants import NODATA, DEFAULT_OUTPUT_NODATA, nodata_window
@@ -981,22 +982,7 @@ def _save_input_diagnostic(save, feedback):
         save()
     except Exception as record_error:
         message=f'入力診断を input_report.json に保存できませんでした: {record_error}'
-        try:
-            if feedback is not None and hasattr(feedback, 'pushWarning'):
-                feedback.pushWarning(message)
-                return
-        except Exception:
-            pass
-        # stderr may use a legacy console encoding or itself be closed.
-        try:
-            print(message, file=sys.stderr)
-        except UnicodeEncodeError:
-            try:
-                print('Could not save input_report.json.', file=sys.stderr)
-            except (OSError, ValueError):
-                pass
-        except (OSError, ValueError):
-            pass
+        warn_processing(feedback, message, fallback='Could not save input_report.json.')
 
 
 def _record_input_safety_stop(report, error, save, feedback):

@@ -165,6 +165,20 @@ jobs:
           persist-credentials: false
       - name: Build the plugin ZIP
         run: python3 validation/build_plugin_zip.py --commit HEAD --out "$RUNNER_TEMP/zip"
+      - name: Verify the distribution excludes repository tests
+        run: |
+          python3 - <<'PYZIP'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          archives = list((Path(os.environ['RUNNER_TEMP']) / 'zip').glob('*.zip'))
+          assert len(archives) == 1
+          with ZipFile(archives[0]) as archive:
+              assert archive.testzip() is None
+              assert 'dem_map_sheets/metadata.txt' in archive.namelist()
+              assert not any(name.startswith('dem_map_sheets/tests/') for name in archive.namelist())
+          PYZIP
       - name: Upload the ZIP and its manifest
         uses: actions/upload-artifact@v7
         with:
