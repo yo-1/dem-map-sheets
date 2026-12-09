@@ -6,7 +6,7 @@ import processing
 from osgeo import gdal
 from qgis.core import Qgis, QgsApplication
 from dem_map_sheets.version import VERSION
-EXPECTED_VERSION = '0.3.0'
+EXPECTED_VERSION = '0.3.1'
 if VERSION != EXPECTED_VERSION:
     raise RuntimeError(f'検証対象は v{EXPECTED_VERSION} です。現在: v{VERSION}')
 if not QgsApplication.processingRegistry().algorithmById('demmapsheets:create'):

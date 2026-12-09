@@ -81,15 +81,15 @@ class SharedManifestTests(unittest.TestCase):
         artifact = self.root / '02_merged_dem.tif'
         artifact.write_bytes(b'good')
         digest = hashlib.sha256(b'good').hexdigest()
-        secret = r'C:\Users\PRIVATE~1\秘密?token=private'
+        restricted_path = r'C:\Users\PRIVATE~1\秘密?token=private'
         record = self.complete([
             {'path': name, 'bytes': 4, 'sha256': digest}
-            for name in (artifact.name, secret, '../external', 'run_manifest.json',
+            for name in (artifact.name, restricted_path, '../external', 'run_manifest.json',
                          '03_terrainrgb_xyz/0/0/0.png')
         ])
-        record.update(error=secret, failure_detail=[secret], target_crs='EPSG:6677',
+        record.update(error=restricted_path, failure_detail=[restricted_path], target_crs='EPSG:6677',
                       vertical_reference='測地成果2011（標高）',
-                      warnings=['all_nodata_output', secret])
+                      warnings=['all_nodata_output', restricted_path])
         ref = self.publish(record)
         self.assertEqual(self.warnings, [])
         self.assertEqual(set(ref), {'run_id', 'path', 'sha256', 'bytes'})

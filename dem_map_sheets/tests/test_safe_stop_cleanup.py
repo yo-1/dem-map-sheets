@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -88,7 +89,7 @@ class SafeStopCleanupTests(unittest.TestCase):
     def _owned(self, root):
         out=Path(root)/'out';out.mkdir()
         source=out/'01_source_dem';source.mkdir()
-        owned={'dirs':{},'files':{},'token':'test-owner','marker_name':'.dem_run_owner'}
+        owned={'dirs':{},'files':{},'token':uuid.uuid4().hex,'marker_name':'.dem_run_owner'}
         dp._mark_directory(out,owned);dp._mark_directory(source,owned)
         return out,source,owned
 
