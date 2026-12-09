@@ -40,6 +40,7 @@ jobs:
           print('Python:', sys.version, 'GDAL:', gdal.VersionInfo('--version'), flush=True)
           tests = [
             ('test_run_manifest', 'SharedManifestTests'),
+            ('test_warning_fallback', 'WarningFallbackTests'),
             ('test_diagnostic_save', 'DiagnosticSaveTests'),
             ('test_explicit_mask_revival', 'ExplicitMaskRevival'),
             ('test_output_warnings', 'AllNoDataWarningTests'),

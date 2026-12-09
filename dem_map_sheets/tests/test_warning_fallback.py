@@ -17,7 +17,7 @@ class WarningFallbackTests(unittest.TestCase):
 
     def test_console_encoding_failure_uses_ascii_fallback(self):
         raw = BytesIO()
-        stderr = TextIOWrapper(raw, encoding='ascii', write_through=True)
+        stderr = TextIOWrapper(raw, encoding='ascii', newline='\n', write_through=True)
         with patch('dem_map_sheets.engine.progress.sys.stderr', stderr):
             warn_processing(None, '診断警告', fallback='Could not save input_report.json.')
         self.assertEqual(raw.getvalue(), b'Could not save input_report.json.\n')
