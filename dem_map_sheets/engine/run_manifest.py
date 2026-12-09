@@ -232,8 +232,12 @@ def _commit_generation(fd, payload):
                 dst_dir_fd=fd, follow_symlinks=True)
 
 
-def publish_manifest(out, identity, record, code=None, *, warn):
+def publish_manifest(out, identity, record, code=None, *, warn, inform=print):
     """Return a success-only reference for this run's verified publication."""
+    if sys.platform != 'linux' or not hasattr(os, 'O_TMPFILE'):
+        inform('この環境では共有出力を利用できません。今回の共有参照はありません。'
+               '旧固定名 run_manifest.json は共有証跡として無効です。')
+        return None
     root = Path(out).absolute()
     try:
         if identity is None:
