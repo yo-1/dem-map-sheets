@@ -179,6 +179,34 @@ jobs:
               assert 'dem_map_sheets/metadata.txt' in archive.namelist()
               assert not any(name.startswith('dem_map_sheets/tests/') for name in archive.namelist())
           PYZIP
+      - name: Scan the exact distribution ZIP (all Bandit severities)
+        run: |
+          python3 -m pip install --user bandit==1.9.4
+          python3 - <<'PYSCAN'
+          import os
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from zipfile import ZipFile
+          import subprocess
+          import sys
+
+          archives = list((Path(os.environ['RUNNER_TEMP']) / 'zip').glob('*.zip'))
+          assert len(archives) == 1, f'Expected one ZIP: {archives}'
+          with TemporaryDirectory() as extracted:
+              with ZipFile(archives[0]) as archive:
+                  assert archive.testzip() is None, 'Corrupt ZIP member'
+                  archive.extractall(extracted)
+              target = Path(extracted) / 'dem_map_sheets'
+              assert (target / 'metadata.txt').is_file(), 'Missing plugin root'
+              cmd = [sys.executable, '-m', 'bandit', '-r', str(target),
+                     '--severity-level', 'low', '--confidence-level', 'low',
+                     '--exit-zero']
+              # Do not allow --exit-zero; every finding must block the release.
+              cmd.remove('--exit-zero')
+              result = subprocess.run(cmd, check=False)
+              if result.returncode:
+                  raise SystemExit(f'Distribution ZIP Bandit scan blocked release (exit {result.returncode})')
+          PYSCAN
       - name: Upload the ZIP and its manifest
         uses: actions/upload-artifact@v7
         with:
