@@ -104,7 +104,7 @@ class QGISRuntimeFixtureTests(unittest.TestCase):
         registry.algorithmById.return_value = None
         processing = mock.Mock()
         osgeo = types.SimpleNamespace(gdal=mock.Mock())
-        version = types.SimpleNamespace(VERSION="0.2.1-rc4")
+        version = types.SimpleNamespace(VERSION="0.3.0")
         script = Path(__file__).resolve().parents[2] / "validation" / "qgis_processing_check.py"
         with self._qgis_modules(cls), mock.patch.dict(sys.modules, {
                 "processing": processing, "osgeo": osgeo, "dem_map_sheets.version": version}):
