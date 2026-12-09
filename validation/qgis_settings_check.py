@@ -1,4 +1,4 @@
-"""Run inside the QGIS Python console, after enabling rc4 and restarting QGIS.
+"""Run inside the QGIS Python console, after enabling the target version and restarting QGIS.
 
 Uses real Processing widgets; intercepts only file pickers and message boxes.
 Does not start DEM processing or change the installed plugin.
@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 import json
 import platform
+import shutil
 import traceback
 import uuid
 
@@ -16,7 +17,10 @@ from qgis.PyQt.QtWidgets import QApplication, QFileDialog, QMessageBox
 from osgeo import gdal
 from dem_map_sheets.version import VERSION
 from dem_map_sheets.settings_dialog import SettingsDialog, portable
-from dem_map_sheets.profiles import resolve_vertical
+from dem_map_sheets.profiles import resolve_vertical, save_profile
+
+
+EXPECTED_VERSION = '0.3.0'
 
 
 def check_settings():
@@ -43,9 +47,9 @@ def check_settings():
         return collect
 
     try:
-        require(VERSION == '0.2.1', '対象版をインストールしてQGISを再起動してください: ' + VERSION)
+        require(VERSION == EXPECTED_VERSION, f'検証対象は v{EXPECTED_VERSION} です。現在: v{VERSION}')
         algorithm = QgsApplication.processingRegistry().createAlgorithmById('demmapsheets:create')
-        require(algorithm is not None, 'DEM Map Sheetsを有効にしてください。')
+        require(algorithm is not None, 'DEM Map Sheets の Processing アルゴリズム demmapsheets:create が登録されていません。')
         dialog = SettingsDialog(algorithm)
         dialog.show()
         QApplication.processEvents()
@@ -63,8 +67,8 @@ def check_settings():
             raise AssertionError('Dynamic expression accepted')
         check('dynamic_property_rejected', dynamic)
         check('vertical_other', lambda: require(resolve_vertical(4, '試験基準') == '試験基準', '標高基準'))
-        source = root / 'dummy.asc'
-        source.write_text('UI test placeholder; do not process this file.\n', encoding='utf-8')
+        source = root / 'input.asc'
+        shutil.copyfile(Path(__file__).resolve().parent / 'data' / 'year' / 'a.asc', source)
         params = dict(INPUT_TYPE=0, FILES=[str(source)], INPUT_CRS='EPSG:6677', CRS='EPSG:6677',
                       CELL=2.5, VERTICAL_MODE=4, VERTICAL='試験基準', MERGE_PRIORITY=2,
                       TERRAINRGB=False, OUTPUT=str(root / 'output'))
@@ -102,16 +106,18 @@ def check_settings():
                     dialog.profile_buttons[0].click()
                 require(blank_profile.is_file(), 'Blank-CRS profile was not saved')
                 saved = json.loads(blank_profile.read_text(encoding='utf-8'))
-                require(saved['parameters'].get('CRS') == '', saved)
+                # A blank optional widget may serialize as a null QVariant
+                # or as an empty CRS string, depending on the QGIS version.
+                require('CRS' in saved['parameters'] and saved['parameters']['CRS'] in (None, ''), saved)
                 dialog.setParameters(params)
                 before = len(messages)
                 with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(blank_profile), 'JSON')):
                     dialog.profile_buttons[1].click()
                 current = portable(dialog.mainWidget().createProcessingParameters(
                     QgsProcessingParametersGenerator.Flag.SkipValidation))
-                require(current.get('CRS') == '', current)
+                require('CRS' in current and current['CRS'] in (None, ''), current)
                 require(not any(m['kind'] == 'warning' for m in messages[before:]), messages[before:])
-                require(not algorithm.parameterDefinition('CRS').checkValueIsAcceptable('', dialog.mainWidget().processing_context),
+                require(not algorithm.parameterDefinition('CRS').checkValueIsAcceptable(current['CRS'], dialog.mainWidget().processing_context),
                         'Unset CRS must remain invalid for processing')
             check('unset_crs_save_load_roundtrip', unset_crs_roundtrip)
 
@@ -124,7 +130,6 @@ def check_settings():
                         before = portable(dialog.mainWidget().createProcessingParameters(
                             QgsProcessingParametersGenerator.Flag.SkipValidation))
                         invalid_values = {**before, key: bad_value}
-                        from dem_map_sheets.profiles import save_profile
                         save_profile(valid_profile, invalid_values)
                         msg_start = len(messages)
                         with patch.object(QFileDialog, 'getOpenFileName',
@@ -138,10 +143,11 @@ def check_settings():
             check('invalid_crs_preserves_widgets', invalid_crs_preserves_settings)
 
             def missing():
-                require(profile.exists(), 'Roundtrip must pass first')
-                source.unlink(missing_ok=True)
+                missing_path = root / 'not_present.asc'
+                missing_profile = root / 'missing_input.json'
+                save_profile(missing_profile, {**params, 'FILES': [str(missing_path)]})
                 before = len(messages)
-                with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(profile), 'JSON')):
+                with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(missing_profile), 'JSON')):
                     dialog.load_settings()
                 require(any('見つからない入力' in m['text'] for m in messages[before:]), messages[before:])
             check('missing_input_notification', missing)

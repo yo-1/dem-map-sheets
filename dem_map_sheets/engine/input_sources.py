@@ -2,22 +2,30 @@
 import csv
 import errno
 import glob
-import json
 import math
 import os
 from pathlib import Path
 import stat
+import sys
+
 import time
 import zipfile
 import numpy as np
+try:
+    from .diagnostic_save import directory_identity, require_directory, save_snapshot
+except ImportError:
+    from diagnostic_save import directory_identity, require_directory, save_snapshot
+
+try:
+    from ._constants import NODATA, DEFAULT_OUTPUT_NODATA, nodata_window
+except ImportError:
+    from _constants import NODATA, DEFAULT_OUTPUT_NODATA, nodata_window
 try:
     from .gsi_dem import parse_dem
     from .forest_dem import expand_sources, classify_sources, read_lem, autodetect_xyz
 except ImportError:
     from gsi_dem import parse_dem
     from forest_dem import expand_sources, classify_sources, read_lem, autodetect_xyz
-
-NODATA = -999999.0
 DEFAULTS = dict(input_type='raster', recursive=True, normalize_rasters=False,
     skip_invalid_rasters=False,
     input_crs='', vertical_reference='', text_delimiter='comma', text_encoding='utf-8-sig',
@@ -192,6 +200,31 @@ def _scan_directory(directory, recursive, extensions, feedback=None):
     return sorted(found, key=lambda p: str(p).lower())
 
 
+def check_output_nodata(value):
+    """Validate an output NoData value and return it as a float.
+
+    Every deliverable is Float32, so a value Float32 cannot hold
+    exactly would silently differ from the value recorded in
+    run.json and from the value a user specified; reject it here
+    instead of letting it drift downstream.
+    """
+    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value):
+        raise ValueError('output_nodata must be a finite number（出力NoData値は有限の数で指定してください）')
+    if float(np.float32(value)) != float(value):
+        raise ValueError('output_nodata must be exactly representable in Float32（出力NoData値はFloat32で正確に表せる値で指定してください）')
+    return float(value)
+
+
+def output_nodata_of(c):
+    """Effective output NoData for a pipeline config: the configured
+    value when present (validate_input checks it), else the default.
+    Direct engine callers that build configs without the
+    pipeline-level key get the same default run() applies."""
+    if 'output_nodata' in c and c['output_nodata'] is not None:
+        return check_output_nodata(c['output_nodata'])
+    return DEFAULT_OUTPUT_NODATA
+
+
 def validate_input(c):
     if c['input_type'] not in EXTENSIONS:
         raise ValueError('input_type: raster, gsi, text, lidar or forest')
@@ -203,6 +236,8 @@ def validate_input(c):
             or not isinstance(c['cell_size'],(int,float))
             or not math.isfinite(c['cell_size']) or c['cell_size']<=0):
         raise ValueError('cell_size must be finite and positive（セルサイズは有限の正数を指定してください）')
+    if 'output_nodata' in c:
+        check_output_nodata(c['output_nodata'])
     if 'target_crs' in c and (not isinstance(c['target_crs'],str)
             or not c['target_crs'].strip()):
         raise ValueError('target_crs is required（対象CRSを指定してください）')
@@ -267,18 +302,21 @@ def discover(inputs, base_dir, c, feedback=None):
     for entry in inputs:
         p=Path(entry).expanduser()
         if not p.is_absolute():p=Path(base_dir)/p
-        try:
-            mode = _network_call(f'入力パス確認: {p}', lambda: _stat_input_path(p).st_mode, feedback)
-            matches = [p]
-        except FileNotFoundError:
+        if glob.has_magic(str(p)):
+            # Windows os.stat('*.tif') raises WinError 123, not FileNotFoundError.
+            # Expand wildcard paths before attempting to stat individual matches.
             mode = None
-            if glob.has_magic(str(p)):
-                matches = [Path(x) for x in _network_call(
-                    f'入力パターン検索: {p}',
-                    lambda: sorted(glob.glob(str(p), recursive=c['recursive'])), feedback)]
-            else:
+            matches = [Path(x) for x in _network_call(
+                f'入力パターン検索: {p}',
+                lambda: sorted(glob.glob(str(p), recursive=c['recursive'])), feedback)]
+        else:
+            try:
+                mode = _network_call(f'入力パス確認: {p}', lambda: _stat_input_path(p).st_mode, feedback)
+                matches = [p]
+            except FileNotFoundError:
+                mode = None
                 matches = []
-        if not matches:raise ValueError('No input matched: '+str(entry)+'（入力ファイルが見つかりません。パスの綴りとファイルの存在を確認してください）')
+        if not matches:raise InputNotFoundError('No input matched: '+str(entry)+'（入力ファイルが見つかりません。パスの綴りとファイルの存在を確認してください）')
         found=0
         companion_only=0
         for match in matches:
@@ -345,30 +383,312 @@ def has_world_file(path):
     return any(p.is_file() and p.name.lower() in expected for p in path.parent.iterdir())
 
 
-def normalize(path, dest, c, gdal, osr, feedback=None, override_nodata=True):
+def collision_cells(block, finite, declared_nodata, output_nodata):
+    """Mask of valid cells GDAL would re-read as the output NoData value.
+
+    Valid means finite and not exactly the declared NoData. The comparison
+    with the OUTPUT value uses the GDAL-equivalent window (nodata_window),
+    not exact equality: GDAL reads a cell near a NoData value as NoData
+    (-9999 +-4 float32 steps), so a valid -9999.002 would vanish in the
+    deliverable although it differs from -9999.  Such cells are never
+    converted here.
+    """
+    _v,lo,hi=nodata_window(output_nodata)
+    valid=finite
+    if declared_nodata is not None and math.isfinite(declared_nodata):
+        # The declaration is an exact value: a cell that merely lies near it is
+        # different data (and is reported as a collision when it is also near the
+        # output NoData), never silently treated as missing.
+        valid=valid&(block!=np.float32(declared_nodata))
+    return valid&(block>=lo)&(block<=hi)
+
+
+def add_collision_detail(detail, hits, y0, values, geotransform, limit=5):
+    """Fold one block's collision cells into ``detail`` (first positions, distinct values)."""
+    rows,cols=np.nonzero(hits)
+    found=detail.setdefault('values',set())
+    if len(found)<16:found.update(float(v) for v in np.unique(values[hits])[:16])
+    positions=detail.setdefault('positions',[])
+    for r,c in zip(rows[:limit],cols[:limit]):
+        if len(positions)>=limit:break
+        row=int(y0+r);col=int(c);entry={'row':row,'col':col,'value':float(values[r,c])}
+        if geotransform is not None:
+            gt=geotransform
+            entry['x']=gt[0]+(col+0.5)*gt[1]+(row+0.5)*gt[2]
+            entry['y']=gt[3]+(col+0.5)*gt[4]+(row+0.5)*gt[5]
+        positions.append(entry)
+
+
+def collision_entry(source, stage, output_nodata, count, detail):
+    """One structured collision record (input_report / run.json failure_detail)."""
+    _v,lo,hi=nodata_window(output_nodata)
+    return {'source':str(source),'stage':stage,'role':'output','output_nodata':float(output_nodata),
+            'nodata_window':[lo,hi],'count':int(count),'nodata_collision_cells':int(count),
+            'values':sorted(detail.get('values',())),'positions':detail.get('positions',[]),
+            'value':(sorted(detail.get('values',()))[0] if detail.get('values') else float(output_nodata))}
+
+
+def input_mask_collision_entry(source, stage, declared_nodata, count, detail,
+                               origin='band', band_nodata=None):
+    """One structured record for cells near the effective INPUT NoData
+    (band declaration or active override; input_report / run.json
+    failure_detail, role 'input_declared'). The window is the declared
+    value's own nodata_window: the cells lie inside it but are not
+    exactly the declared value."""
+    _v,lo,hi=nodata_window(declared_nodata)
+    actual=band_nodata if origin=='override' or band_nodata is not None else declared_nodata
+    band_definition=(float(actual) if actual is not None and math.isfinite(actual) else
+                     str(actual) if actual is not None else None)
+    return {'source':str(source),'stage':stage,'role':'input_declared',
+            'declared_nodata':float(declared_nodata),
+            # Keep declared_nodata as the legacy effective value for consumers.
+            'effective_source_nodata':float(declared_nodata),
+            'effective_source_nodata_origin':origin,
+            'band_declared_nodata':band_definition,
+            'nodata_window':[lo,hi],'count':int(count),'nodata_collision_cells':int(count),
+            'values':sorted(detail.get('values',())),'positions':detail.get('positions',[]),
+            'value':(sorted(detail.get('values',()))[0] if detail.get('values') else float(declared_nodata))}
+
+
+def mask_revival_entry(source, stage, declared_nodata, band_nodata, origin, count, detail, gdal):
+    """Explicitly masked-out cells whose values are numerically valid to GDAL.
+
+    The count is a potential input risk, not a count of cells actually
+    restored to the deliverable (priority selection can hide them).
+    """
+    return {'source':str(source),'stage':stage,'role':'input_mask_revival',
+            'effective_source_nodata':float(declared_nodata),
+            'effective_source_nodata_origin':origin,
+            'band_declared_nodata':float(band_nodata) if band_nodata is not None else None,
+            'gdal_version':gdal.VersionInfo('--version'),
+            'count_kind':'potential_input_risk_cells','count':int(count),
+            'nodata_collision_cells':int(count),
+            'values':sorted(detail.get('values',())), 'positions':detail.get('positions',[])}
+
+
+def _is_explicit_mask(flags, gdal):
+    # RFC 15: a per-band mask can have no flags. A shared explicit
+    # mask sets PER_DATASET; an alpha mask can set it as well.
+    return flags in (0, gdal.GMF_PER_DATASET)
+
+
+def _scan_explicit_mask_revival(band, declared, gdal, geotransform=None):
+    """Compare the explicit mask to GDAL's numeric NoData mask blockwise.
+
+    A MEM band of the source data type delegates the equality/tolerance
+    decision to the running GDAL version, including Float32 rounding.
+    """
+    flags=band.GetMaskFlags()
+    if declared is None or not math.isfinite(declared) or not _is_explicit_mask(flags, gdal):
+        return 0,{}
+    mask_band=band.GetMaskBand()
+    height=min(512,band.YSize)
+    probe=gdal.GetDriverByName('MEM').Create('',band.XSize,height,1,band.DataType)
+    if probe is None:raise RuntimeError('Cannot create GDAL NoData mask probe')
+    numeric=probe.GetRasterBand(1)
+    numeric.SetNoDataValue(float(declared))
+    detail={};count=0
+    for y in range(0,band.YSize,512):
+        rows=min(512,band.YSize-y)
+        block=band.ReadAsArray(0,y,band.XSize,rows)
+        explicit=mask_band.ReadAsArray(0,y,band.XSize,rows)
+        if block is None or explicit is None:
+            raise RuntimeError('Raster or explicit mask read failed during NoData scan')
+        if numeric.WriteArray(block,0,0)!=0:
+            raise RuntimeError('GDAL NoData mask probe write failed')
+        numeric.FlushCache()
+        valid=numeric.GetMaskBand().ReadAsArray(0,0,band.XSize,rows)
+        if valid is None:raise RuntimeError('GDAL NoData mask probe read failed')
+        hits=(explicit==0)&(valid!=0)&np.isfinite(block)
+        n=int(hits.sum());count+=n
+        if n:add_collision_detail(detail,hits,y,block,geotransform)
+    numeric=None;probe=None
+    return count,detail
+
+
+def _mask_revival_unknown(source, stage, declared, gdal, cause):
+    """A failed comparison cannot authorize successful output or source skipping."""
+    entry={'source':str(source),'stage':stage,'role':'input_mask_revival',
+           'effective_source_nodata':float(declared) if declared is not None else None,
+           'gdal_version':gdal.VersionInfo('--version'),
+           'count_kind':'undetermined_input_risk_cells','count':None,
+           'reason':str(cause)}
+    error=NoDataCollisionError(
+        f'入力「{source}」の明示マスクとGDAL数値NoData判定を照合できません。'
+        f'安全を確認できないため処理を停止しました。原因: {cause} '
+        '(Could not verify the explicit input mask against numeric GDAL NoData; processing stopped.)')
+    error.detail=[entry]
+    return error
+
+
+def _scan_source_band(band, declared_nodata, output_nodata, geotransform=None, detail=None,
+                      mask_band=None, input_detail=None, mask_from_nodata=True, scan_override_window=False):
+    """One blockwise pass over a source band before warping.
+
+    Returns (nonfinite, collisions, input_collisions). Non-finite
+    cells (NaN and +/-inf) are not elevations; the caller
+    materializes them as missing. Collisions are valid cells equal
+    to - or within GDAL's NoData tolerance of - output_nodata (see
+    collision_cells): valid data the output would silently re-read
+    as NoData. They are counted (and, when ``detail`` is given,
+    located) so the caller can stop with a precise report; nothing
+    is converted here.
+
+    ``mask_band`` may be NoData-derived (GMF_NODATA) or explicit
+    (flags 0 or GMF_PER_DATASET). For NoData-derived masks, near-declaration cells
+    with mask=0 are at risk. For explicit masks, near-declaration cells
+    marked valid (mask!=0) can still be dropped by GDAL Warp. Only
+    finite values near but not exactly equal to declared NoData count.
+    Output collisions are excluded to avoid double counting.
+    """
+    nonfinite=0;collisions=0;input_collisions=0
+    for y in range(0,band.YSize,512):
+        block=band.ReadAsArray(0,y,band.XSize,min(512,band.YSize-y))
+        if block is None:raise RuntimeError('Raster read failed during NoData scan')
+        finite=np.isfinite(block)
+        nonfinite+=int((~finite).sum())
+        mask=None
+        if mask_band is not None:
+            mask=mask_band.ReadAsArray(0,y,band.XSize,min(512,band.YSize-y))
+            if mask is None:raise RuntimeError('Raster mask read failed during NoData scan')
+        hits=collision_cells(block,finite,declared_nodata,output_nodata)
+        if mask is not None and not mask_from_nodata:
+            # Explicitly invalid pixels cannot also be valid elevations
+            # colliding with the output NoData value.
+            hits=hits&(mask!=0)
+        n=int(hits.sum());collisions+=n
+        if n and detail is not None:add_collision_detail(detail,hits,y,block,geotransform)
+        if mask_band is not None or scan_override_window:
+            # A NoData-derived mask marks near-declaration cells invalid (0).
+            # An explicit mask can mark the same cells valid (255), yet GDAL
+            # Warp still treats them as source NoData. Guard both cases.
+            _v,lo,hi=nodata_window(declared_nodata)
+            near_value=finite&(block!=block.dtype.type(declared_nodata))&(block>=lo)&(block<=hi)
+            # An explicit srcNodata override is interpreted by GDAL Warp
+            # even without a source mask or band NoData declaration.
+            if mask is not None and (not scan_override_window or not mask_from_nodata):
+                near_value &= (mask==0) if mask_from_nodata else (mask!=0)
+            near=near_value&~hits
+            m=int(near.sum());input_collisions+=m
+            if m and input_detail is not None:add_collision_detail(input_detail,near,y,block,geotransform)
+    return nonfinite,collisions,input_collisions
+
+
+def _write_cleaned_source(src, band, dest, fill, gdal):
+    """Copy a single-band source with every non-finite cell replaced
+    by fill and the band NoData set to fill. Used only when a source
+    actually carries NaN/inf cells: how the GDAL warper treats NaN
+    as a missing value alongside a declared srcNodata is not
+    portable across GDAL versions (audit P5/P6), so the conversion
+    happens here, explicitly, instead of relying on warper quirks.
+    The copy lives next to the warp destination inside the run's
+    work directory and shares its lifetime.
+    """
+    driver=gdal.GetDriverByName('GTiff')
+    out=driver.Create(str(dest),src.RasterXSize,src.RasterYSize,1,gdal.GDT_Float32,
+        options=['TILED=YES','COMPRESS=DEFLATE','PREDICTOR=3','BIGTIFF=IF_SAFER'])
+    if out is None:raise RuntimeError('Cannot create '+str(dest))
+    out.SetGeoTransform(src.GetGeoTransform())
+    projection=src.GetProjection()
+    if projection:out.SetProjection(projection)
+    oband=out.GetRasterBand(1)
+    oband.SetNoDataValue(float(fill))
+    for y in range(0,band.YSize,512):
+        block=band.ReadAsArray(0,y,band.XSize,min(512,band.YSize-y))
+        if block is None:raise RuntimeError('Raster read failed: '+str(dest))
+        block=np.where(np.isfinite(block),block,fill).astype('float32')
+        if oband.WriteArray(block,0,y)!=0:raise RuntimeError('Raster write failed')
+    out.FlushCache();out=None
+
+
+def normalize(path, dest, c, gdal, osr, feedback=None, override_nodata=True, notes=None):
     """Create a disk-backed warped VRT on the common target grid.
 
     A VRT keeps province-scale inputs virtual.  The pipeline later reads only
     the map sheet being rendered, so total source pixel count is not a RAM
     limit and no full-size normalized copy is materialized here.
+
+    Missing cells in the result always carry the config's
+    output_nodata. Which finite cells are missing is decided by the
+    source's own declared definition - the band NoData, or
+    source_nodata when the caller overrides - never by guessing
+    -9999/-999999. Non-finite cells (NaN/inf) are missing by
+    construction: they are materialized to the declared value (or
+    to output_nodata when the source declares nothing) before
+    warping, so they can neither leak through as numbers nor hide
+    valid lower-priority data at merge time. A raster with no
+    definition and no non-finite cells still stops with an error:
+    there is nothing to interpret its values with.
     """
     cancelled(feedback)
     src=gdal.Open(str(path))
     if src is None or src.RasterCount!=1:raise ValueError('Expected single-band elevation raster: '+str(path))
     band=src.GetRasterBand(1)
-    if override_nodata and c['source_nodata'] is None and band.GetNoDataValue() is None:
-        raise ValueError('Source raster has no NoData definition; specify source_nodata: '+str(path)+'（入力ラスタにNoDataが定義されていません。source_nodata（元データの無効値）を指定してください）')
     if band.GetScale() not in (None,1) or band.GetOffset() not in (None,0):
         raise ValueError('Apply raster scale/offset to elevation values before import: '+str(path))
+    out_nd=output_nodata_of(c)
+    band_nodata=band.GetNoDataValue()
+    if override_nodata and c['source_nodata'] is not None:
+        declared=c['source_nodata']
+    else:
+        declared=band_nodata
+    mask_band=None
+    mask_from_nodata=True
+    mask_flags=band.GetMaskFlags()
+    if _is_explicit_mask(mask_flags, gdal):
+        mask_band=band.GetMaskBand();mask_from_nodata=False
+    elif band_nodata is not None and math.isfinite(band_nodata) and declared==band_nodata:
+        # The warp uses the band's own NoData declaration. Inspect both
+        # NoData-derived and explicit per-dataset masks; a valid explicit
+        # mask does not guarantee Warp preserves near-declaration values.
+        if mask_flags==gdal.GMF_NODATA:
+            mask_band=band.GetMaskBand()
+            mask_from_nodata=(mask_flags==gdal.GMF_NODATA)
+    scan_override_window=(override_nodata and c['source_nodata'] is not None and
+                          declared!=band_nodata)
+    try:
+        revival_count,revival_detail=_scan_explicit_mask_revival(
+            band,declared,gdal,src.GetGeoTransform())
+    except Exception as exc:
+        raise _mask_revival_unknown(path,'normalize',declared,gdal,exc) from exc
+    scan_detail={};input_detail={}
+    nonfinite,collisions,input_collisions=_scan_source_band(
+        band,declared,out_nd,src.GetGeoTransform(),scan_detail,mask_band,input_detail,
+        mask_from_nodata,scan_override_window)
+    if override_nodata and c['source_nodata'] is None and band_nodata is None and not nonfinite:
+        raise ValueError('Source raster has no NoData definition; specify source_nodata: '+str(path)+'（入力ラスタにNoDataが定義されていません。source_nodata（元データの無効値）を指定してください）')
     source=crs_of(c['input_crs'] or src.GetProjection(),osr)
     kwargs=dict(format='VRT',srcSRS=source.ExportToWkt(),dstSRS=c['target_crs'],
         xRes=c['cell_size'],yRes=c['cell_size'],targetAlignedPixels=True,
-        outputType=gdal.GDT_Float32,resampleAlg='bilinear',dstNodata=NODATA,errorThreshold=0)
+        outputType=gdal.GDT_Float32,resampleAlg='bilinear',dstNodata=out_nd,errorThreshold=0)
     if override_nodata and c['source_nodata'] is not None:kwargs['srcNodata']=c['source_nodata']
+    warp_source=src
+    if nonfinite:
+        fill=declared if (declared is not None and math.isfinite(declared)) else out_nd
+        clean_dest=Path(str(dest)).with_name(Path(str(dest)).stem+'_src.tif')
+        _write_cleaned_source(src,band,clean_dest,fill,gdal)
+        warp_source=gdal.Open(str(clean_dest))
+        if warp_source is None:raise RuntimeError('Input reprojection failed: '+str(path))
     dest=Path(dest).with_suffix('.vrt')
-    vrt=gdal.Warp(str(dest),src,**kwargs)
+    vrt=gdal.Warp(str(dest),warp_source,**kwargs)
     if vrt is None:raise RuntimeError('Input reprojection failed: '+str(path))
     vrt.FlushCache();vrt=src=None
+    if notes is not None and (nonfinite or collisions):
+        entry={'source':str(path),'nonfinite_cells':int(nonfinite),
+               'nodata_collision_cells':int(collisions)}
+        if collisions:entry.update(collision_entry(path,'normalize',out_nd,collisions,scan_detail))
+        notes.append(entry)
+    if notes is not None and input_collisions:
+        entry={'source':str(path),'nonfinite_cells':0,
+               'nodata_collision_cells':int(input_collisions)}
+        origin='override' if override_nodata and c['source_nodata'] is not None else 'band'
+        entry.update(input_mask_collision_entry(path,'normalize',declared,input_collisions,input_detail,
+                                               origin,band_nodata))
+        notes.append(entry)
+    if notes is not None and revival_count:
+        origin='override' if override_nodata and c['source_nodata'] is not None else 'band'
+        notes.append(mask_revival_entry(path,'normalize',declared,band_nodata,origin,
+                                        revival_count,revival_detail,gdal))
     cancelled(feedback)
     return str(dest)
 
@@ -447,7 +767,7 @@ def infer_grid_cell(path,c,feedback=None):
 
 
 
-def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None):
+def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None,notes=None):
     groups=[];base=None
     for path in paths:
         ds=gdal.Open(path);srs=ds.GetSpatialRef();gt=ds.GetGeoTransform()
@@ -469,8 +789,12 @@ def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None):
         if mosaic is None:raise RuntimeError('GSI mosaic failed')
         mosaic.FlushCache();mosaic=None
         results.append(normalize(mosaicpath,work/f'aligned_group_{i:06d}.tif',
-            {**c,'input_crs':'','max_input_pixels':c['max_pixels']},gdal,osr,feedback,False))
+            {**c,'input_crs':'','max_input_pixels':c['max_pixels']},gdal,osr,feedback,False,notes))
     return results
+
+
+class InputNotFoundError(ValueError):
+    """An explicitly requested input did not resolve to a file."""
 
 
 class NoUsableInputError(ValueError):
@@ -479,9 +803,205 @@ class NoUsableInputError(ValueError):
     nothing' apart from other input errors when skipping is on."""
 
 
+class NoDataCollisionError(ValueError):
+    """A valid input cell equals the configured output NoData value.
+
+    Raised instead of warning-and-continue (Issue #8 independent
+    audit, 2026-11-11): such a cell would be re-read as missing in
+    every deliverable, so the run stops and no successful product is
+    published. The enforcement points raise it outside the per-input
+    skip handlers, so skip_invalid_rasters never converts a
+    collision into a silent skip."""
+
+
+def nodata_collision_error(source, output_nodata, cells, entries=None):
+    """The bilingual stop for a NoData collision: it names the input,
+    the colliding value(s), example positions and the detected cell
+    count, and gives the remedy (choose a different output NoData value
+    and re-run).
+
+    A collision is a valid cell equal to - or inside GDAL's NoData
+    tolerance of - the output NoData value (nodata_window), because GDAL
+    would read it back as missing. ``entries`` (collision_entry dicts)
+    become ``error.detail`` and are recorded in run.json failure_detail.
+    """
+    first=(entries or [{}])[0]
+    _v,lo,hi=nodata_window(output_nodata)
+    values=first.get('values') or []
+    shown=', '.join(f'{v:.4f}' for v in values[:6])
+    where=''
+    positions=first.get('positions') or []
+    if positions:
+        shown_pos=[]
+        for p in positions[:3]:
+            shown_pos.append(f"行{p['row']}・列{p['col']}"+(f"（x={p['x']:.3f}, y={p['y']:.3f}）" if 'x' in p else ''))
+        where=' 位置の例: '+'、'.join(shown_pos)+'。'
+        where_en=' Example positions: '+'; '.join(
+            f"row {p['row']}, col {p['col']}"+(f" (x={p['x']:.3f}, y={p['y']:.3f})" if 'x' in p else '') for p in positions[:3])+'.'
+    else:
+        where_en=''
+    detail_ja=f' 該当値の例: {shown}。' if shown else ''
+    detail_en=f' Example values: {shown}.' if shown else ''
+    error=NoDataCollisionError(
+        f'出力NoData値（{output_nodata}）と一致する、またはGDALが欠測と読み取る近傍（{lo:.4f}〜{hi:.4f}）の有効な標高セルが、入力「{source}」に {cells} 件あります。'
+        f'{detail_ja}{where}'
+        'このまま出力すると、それらのセルは欠測として読み取られてしまうため、処理を停止しました（値の置換や補間は行っていません）。'
+        '別の出力NoData値を指定して、再実行してください。'
+        f' (Valid elevation cells equal to the output NoData value ({output_nodata}), or inside the range GDAL reads as NoData '
+        f'({lo:.4f} to {hi:.4f}), were found in {source}: {cells} cell(s).{detail_en}{where_en} '
+        'Processing stopped; no value was replaced or interpolated. Specify a different output NoData value and re-run.)')
+    error.detail=[dict(e) for e in entries] if entries else [
+        {'source':str(source),'role':'output','output_nodata':float(output_nodata),'count':int(cells)}]
+    return error
+
+
+def input_mask_collision_error(source, declared_nodata, cells, entries=None):
+    """The bilingual stop for an input-mask near-collision: valid cells
+    that do not exactly equal the input's declared NoData value but lie
+    inside the range GDAL reads as that NoData, so GDAL already treats
+    them as missing and the warp would drop them whatever the output
+    NoData value is. It names the input, the declared value, example
+    values and positions and the detected cell count, and gives the
+    remedies. ``entries`` (input_mask_collision_entry dicts) become
+    ``error.detail`` and are recorded in run.json failure_detail."""
+    first=(entries or [{}])[0]
+    _v,lo,hi=nodata_window(declared_nodata)
+    values=first.get('values') or []
+    shown=', '.join(f'{v:.4f}' for v in values[:6])
+    where='';where_en=''
+    positions=first.get('positions') or []
+    if positions:
+        shown_pos=[]
+        for p in positions[:3]:
+            shown_pos.append(f"行{p['row']}・列{p['col']}"+(f"（x={p['x']:.3f}, y={p['y']:.3f}）" if 'x' in p else ''))
+        where=' 位置の例: '+'、'.join(shown_pos)+'。'
+        where_en=' Example positions: '+'; '.join(
+            f"row {p['row']}, col {p['col']}"+(f" (x={p['x']:.3f}, y={p['y']:.3f})" if 'x' in p else '') for p in positions[:3])+'.'
+    detail_ja=f' 該当値の例: {shown}。' if shown else ''
+    detail_en=f' Example values: {shown}.' if shown else ''
+    overridden=first.get('effective_source_nodata_origin')=='override'
+    definition=(f'source_nodata上書き値（{declared_nodata}）' if overridden else
+                f'宣言NoData値（{declared_nodata}）')
+    band_definition=first.get('band_declared_nodata')
+    origin_ja=((' 入力ファイルの宣言NoData値は未設定です。' if band_definition is None else
+                f' 入力ファイルの宣言NoData値は {band_definition} です。') if overridden else '')
+    remedy_ja=('元データの欠測定義と有効な標高値を確認し、source_nodataの設定を見直してください。'
+               '上書きが有効な間は入力ファイルのNoData宣言だけを変更しても回避できません。' if overridden else
+               'これらの値が有効な標高なら、入力ファイルのNoData宣言をデータと重ならない値に変更するか、元データの無効値（source_nodata）に宣言値と異なる値を指定して、再実行してください。'
+               '欠測を表す値なら、宣言NoData値と完全一致する値に直してください。')
+    definition_en=('source_nodata override' if overridden else 'input declared NoData value')
+    remedy_en=('Review source_nodata against the actual missing-data definition and valid elevations. '
+               'Changing only the band declaration cannot bypass an active override.' if overridden else
+               'If they are valid elevations, change the input file\'s NoData declaration to a value clear '
+               'of the data, or specify a different source_nodata, and re-run. '
+               'If they represent missing data, store them as exactly the declared NoData value.')
+    impact_ja=('このsource_nodata上書きを入力欠測判定に適用して処理すると、それらのセルが欠測として扱われるため、'
+               '処理を停止しました。出力NoData値だけを変更しても回避できません（値の置換や補間は行っていません）。' if overridden else
+               'このまま処理すると、それらのセルは入力の読み取りの時点で欠測として扱われ、出力NoData値にかかわらず失われてしまうため、処理を停止しました（値の置換や補間は行っていません）。')
+    impact_en=('Applying this source_nodata override would treat them as missing; '
+               'changing only output NoData cannot prevent this. ' if overridden else
+               'GDAL already reads them as missing, so they would be lost whatever the output NoData value is; ')
+    error=NoDataCollisionError(
+        f'入力「{source}」の{definition}と完全一致はしないが、GDALが欠測として読み取る近傍（{lo:.4f}〜{hi:.4f}）の有効な標高セルが {cells} 件あります。'
+        f'{origin_ja}{detail_ja}{where}'
+        f'{impact_ja}'
+        f'{remedy_ja}'
+        f' (Valid elevation cells that do not exactly equal the {definition_en} ({declared_nodata}) '
+        f'but lie inside the range GDAL reads as that NoData ({lo:.4f} to {hi:.4f}) were found in {source}: {cells} cell(s).'
+        f'{detail_en}{where_en} '
+        f'{impact_en}'
+        f'{"Processing" if overridden else "processing"} stopped and no value was replaced or interpolated. {remedy_en})')
+    error.detail=[dict(e) for e in entries] if entries else [
+        {'source':str(source),'role':'input_declared','declared_nodata':float(declared_nodata),'count':int(cells)}]
+    return error
+
+
+def mask_revival_error(first, entries):
+    """Report input-side risk even when an output or another DEM hides it."""
+    positions=first.get('positions',[])
+    version = first['gdal_version'].removeprefix('GDAL ')
+    where=', '.join(f"({p['row']},{p['col']})" for p in positions[:3])
+    error=NoDataCollisionError(
+        f"入力「{first['source']}」の明示マスクで無効（mask=0）とされたセルのうち、"
+        f"GDALの数値NoData判定では有効なセルが {first['count']} 件あります。"
+        f"位置例: {where}。元データのマスクとNoData定義を確認してください。"
+        "出力で実際に復活した件数ではなく潜在的リスク件数です。処理を停止しました。 "
+        f"(Explicit mask=0 cells numerically valid under GDAL NoData: {first['count']} "
+        f"potential input risk cell(s) in {first['source']}; GDAL {version}. "
+        "Processing stopped; this does not claim actual output revival.)")
+    error.detail=[dict(e) for e in entries]
+    return error
+
+
+def point_nodata_collision_error(hits):
+    """The bilingual stop for point inputs whose elevation equals a value that
+    cannot be a point elevation: the output NoData value (interpolation would
+    blend it into neighbouring cells and the result could no longer be told
+    from missing data) or the internal missing-value sentinel (a data cell
+    would be indistinguishable from an empty one).
+
+    ``hits`` is a non-empty list of dicts: source, value, role ('output' or
+    'internal') and count (points). The first hit is named in the message;
+    all hits are kept on ``error.detail`` (recorded in run.json on failure).
+    The message names the input, the colliding value and the point count,
+    and gives the remedy for both readings of the data."""
+    first=hits[0];source=first['source'];value=first['value'];cells=first['count']
+    more=''
+    if len(hits)>1:
+        more=f' ほか {len(hits)-1} 件の入力／値でも検出されています（詳細は run.json の failure_detail）。'
+    if first['role']=='internal':
+        ja=(f'入力点「{source}」に、内部で欠測の印として使う値（{value:g}）と一致する標高の点が {cells} 件あります。'
+            'この値は有効な標高として扱えないため、黙って欠測にせず処理を停止しました。'
+            f'この値が欠測を表すデータなら、元データの無効値（NODATA／source_nodata）に {value:g} を指定して再実行してください。')
+        en=(f'Input points in {source} have elevation {value:g} ({cells} point(s)), the value reserved as the '
+            'internal missing-value marker. Processing stopped instead of silently treating them as missing; '
+            f'if {value:g} marks missing data, specify it as the input NoData (NODATA / source_nodata) and re-run.')
+    else:
+        ja=(f'入力点「{source}」に、出力NoData値（{value:g}）と一致する標高の点が {cells} 件あります。'
+            '補間（IDW・平均・最低値のいずれでも）すると周辺セルの標高が汚染され、欠測とも区別できなくなるため、処理を停止しました。'
+            f'この値が欠測を表すデータなら、元データの無効値（NODATA／source_nodata）に {value:g} を指定し、'
+            '有効な標高なら別の出力NoData値を指定して、再実行してください。')
+        en=(f'Input points in {source} have elevation {value:g} ({cells} point(s)), equal to the output NoData value. '
+            'Interpolating them would contaminate neighbouring cells and make the result indistinguishable from '
+            f'missing data, so processing stopped. If {value:g} marks missing data, specify it as the input NoData '
+            '(NODATA / source_nodata); if it is a valid elevation, choose a different output NoData value and re-run.')
+    error=NoDataCollisionError(f'{ja}{more} ({en})')
+    error.detail=[dict(h) for h in hits]
+    return error
+
+
 def _invalid_raster_reason(path,exc):
     return (f'入力ラスターを読み込めません: {path}。ファイルが破損していないか、TIFF等の対応形式か、'
             f'単一バンドの標高データかを確認してください。GDAL詳細: {exc}')
+
+
+def _save_input_diagnostic(save, feedback):
+    """Keep diagnostic I/O from replacing a processing result or exception."""
+    try:
+        save()
+    except Exception as record_error:
+        message=f'入力診断を input_report.json に保存できませんでした: {record_error}'
+        try:
+            if feedback is not None and hasattr(feedback, 'pushWarning'):
+                feedback.pushWarning(message)
+                return
+        except Exception:
+            pass
+        # stderr may use a legacy console encoding or itself be closed.
+        try:
+            print(message, file=sys.stderr)
+        except UnicodeEncodeError:
+            try:
+                print('Could not save input_report.json.', file=sys.stderr)
+            except (OSError, ValueError):
+                pass
+        except (OSError, ValueError):
+            pass
+
+
+def _record_input_safety_stop(report, error, save, feedback):
+    report.update(status='failed', error=str(error), failure_detail=error.detail)
+    _save_input_diagnostic(save, feedback)
 
 
 def prepare_inputs(c,work,gdal,osr,feedback=None):
@@ -494,7 +1014,18 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
         # or record and skip when skip_invalid_rasters is set.
         report={'mode':'raster_passthrough','ignored':[],
                 'skip_invalid_rasters':bool(c.get('skip_invalid_rasters',False))}
-        kept=[]
+        kept=[];revivals=[]
+        directory = Path(work)
+        try:
+            parent_identity = directory_identity(directory.parent)
+        except OSError:
+            parent_identity = None
+
+        def save_safety_report():
+            require_directory(directory.parent, parent_identity)
+            directory.mkdir(exist_ok=False)
+            save_snapshot(directory, directory_identity(directory), report)
+
         for path in c['inputs']:
             cancelled(feedback)
             ds=None;error=None
@@ -513,6 +1044,25 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                         if ds.GetRasterBand(band_index).Checksum()==-1:
                             error=ValueError('GDAL could not read the raster data (checksum failed)')
                             break
+                    if error is None and ds.RasterCount==1:
+                        band=ds.GetRasterBand(1)
+                        override=c.get('source_nodata')
+                        declared=override if override is not None else band.GetNoDataValue()
+                        try:
+                            count,detail=_scan_explicit_mask_revival(
+                                band,declared,gdal,ds.GetGeoTransform())
+                        except Exception as exc:
+                            raise _mask_revival_unknown(path,'passthrough',declared,gdal,exc) from exc
+                        if count:
+                            revivals.append(mask_revival_entry(
+                                path,'passthrough',declared,band.GetNoDataValue(),
+                                'override' if override is not None else 'band',
+                                count,detail,gdal))
+            except NoDataCollisionError as exc:
+                exc.detail=[*revivals,*exc.detail]
+                report['nodata_value_collisions']=exc.detail
+                _record_input_safety_stop(report,exc,save_safety_report,feedback)
+                raise
             except Exception as exc:
                 error=exc
             finally:
@@ -529,6 +1079,11 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
         if not kept:
             raise NoUsableInputError('使用可能なDEMが見つかりません（No usable DEMs found）: '
                 f"{len(report['ignored'])} input(s) could not be opened")
+        if revivals:
+            report['nodata_value_collisions']=revivals
+            error=mask_revival_error(revivals[0],revivals)
+            _record_input_safety_stop(report,error,save_safety_report,feedback)
+            raise error
         return {**c,'inputs':kept}, report
     if c['input_type']=='forest' and c['forest_grid_cell']!='auto':
         # Configuration, not input data: an invalid configured cell
@@ -546,9 +1101,26 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
     report={'status':'running','input_type':c['input_type'],'sources':[],
              'ignored':[], 'skip_invalid_rasters':c.get('skip_invalid_rasters', False),
             'vertical_reference':c['vertical_reference'],'vertical_conversion':False}
-    reportpath=work/'input_report.json'
-    def save():reportpath.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    diagnostic_identity = directory_identity(work)
+
+    def save_report():
+        save_snapshot(work, diagnostic_identity, report)
+
+    def save():
+        _save_input_diagnostic(save_report, feedback)
     save();outputs=[];ordinal=0
+    notes=[]
+    def fold_notes():
+        # Per-source NoData scan results from normalize(): non-finite
+        # cells materialized as missing, and valid cells colliding
+        # with the output NoData value. Folded into the report (and
+        # thus run.json) instead of vanishing with the work dir.
+        if notes:
+            report.setdefault('nodata_scan',[]).extend(notes)
+            for entry in notes:
+                if entry['nodata_collision_cells']:
+                    report.setdefault('nodata_value_collisions',[]).append(entry)
+            notes.clear()
     try:
         if c['input_type']=='lidar' or (c['input_type']=='text' and c['text_mode']=='points'):
             try:from .point_inputs import points_to_rasters
@@ -610,7 +1182,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                     raw=path;source={**c,'source_nodata':band_nodata if band_nodata is not None else c['forest_nodata']}
                     report['detected'].append({'path':str(path),'kind':'geotiff' if embedded else 'tiff_worldfile'})
                 aligned=work/f'aligned_{ordinal:06d}.tif'
-                outputs.append(normalize(raw,aligned,source,gdal,osr,feedback,kind=='raster'))
+                outputs.append(normalize(raw,aligned,source,gdal,osr,feedback,kind=='raster',notes=notes))
                 report['sources'].append({'path':str(path),'kind':kind});save()
             if len(report['ignored'])>20 and feedback is not None:
                 feedback.pushWarning(f"入力を無視: ほか {len(report['ignored'])-20} 件（詳細は input_report.json を参照）")
@@ -658,7 +1230,9 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                     else:report['sources'].append({'path':path})
                     if c['input_type']=='raster':
                         try:
-                            aligned=normalize(raw,work/f'aligned_{ordinal:06d}.tif',c,gdal,osr,feedback,True)
+                            aligned=normalize(raw,work/f'aligned_{ordinal:06d}.tif',c,gdal,osr,feedback,True,notes)
+                        except NoDataCollisionError:
+                            raise
                         except (ValueError, RuntimeError) as exc:
                             reason=(f'入力ラスターを読み込めません: {path}。ファイルが破損していないか、TIFF等の対応形式か、'
                                     f'単一バンドの標高データかを確認してください。GDAL詳細: {exc}')
@@ -672,7 +1246,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                             continue
                         outputs.append(aligned)
                     else:
-                        outputs.append(normalize(raw,work/f'aligned_{ordinal:06d}.tif',c,gdal,osr,feedback,False))
+                        outputs.append(normalize(raw,work/f'aligned_{ordinal:06d}.tif',c,gdal,osr,feedback,False,notes))
                 save()
             if c['input_type']=='raster' and len(report['ignored'])>20 and feedback is not None:
                 feedback.pushWarning(f"入力を無視: ほか {len(report['ignored'])-20} 件（詳細は input_report.json を参照）")
@@ -680,7 +1254,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
             if any('jgd2024' in d for d in gsi_datums) and any('jgd2011' in d or 'jgd2000' in d for d in gsi_datums):
                 raise ValueError('GSI old/new datum labels are mixed. Unify elevation realizations before merging.')
             if c['input_type']=='gsi' and outputs:
-                outputs=normalize_gsi_groups(outputs,work,c,gdal,osr,feedback)
+                outputs=normalize_gsi_groups(outputs,work,c,gdal,osr,feedback,notes)
         if any(isinstance(s,dict) and str(s.get('original_srs','')).lower() in
                ('fguuid:jgd2011.bl','fguuid:jgd2024.bl') for s in report['sources']):
             # r6: newer EPSG datasets label this horizontal CRS
@@ -703,7 +1277,71 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                 raise NoUsableInputError(f'使用可能なDEMが見つかりません（No usable DEMs found）: {len(ignored)} input(s) ignored; '
                                  f'first reasons: {first}')
             raise ValueError('使用可能なDEMが見つかりません（No usable DEMs found (XML may contain metadata only)）')
+        fold_notes()
+        collisions=report.get('nodata_value_collisions') or []
+        if collisions:
+            # Issue #8 independent audit (2026-11-11): warning-and-
+            # continue is not acceptable - a valid cell equal to the
+            # output NoData value would be re-read as missing in the
+            # deliverable. Stop here, after every source was scanned
+            # so the report names each colliding input; the except
+            # below records the run as failed in input_report.json.
+            entries=[{k:v for k,v in e.items() if k not in ('nonfinite_cells','nodata_collision_cells')} for e in collisions]
+            # The headline message describes the first entry's kind, so it
+            # carries only that kind's subtotal: charging the other kind's
+            # cells to it would misstate both the count and the remedy
+            # (PR #27 review). The other kind, when present, is named
+            # with its own subtotal; every entry stays in failure_detail.
+            first=collisions[0]
+            # Revival was added after the declared-NoData guard. For a mixed
+            # scan keep the existing declared-NoData message as the headline,
+            # even if a different input was scanned first.
+            if any(entry.get('role')=='input_mask_revival' for entry in collisions):
+                first=next((entry for entry in collisions if entry.get('role')=='input_declared'),first)
+            first_role=first.get('role') or 'output'
+            # The headline names the first entry's file, so its count is
+            # that file's own cell count - never a multi-file subtotal
+            # (PR #27 wording review: 'Bに6件' read as B alone holding 6
+            # when B held 2 and the role subtotal was 6). A same-kind
+            # subtotal across files is stated separately, as a subtotal.
+            first_count=first['nodata_collision_cells']
+            own=[e for e in collisions if (e.get('role') or 'output')==first_role]
+            own_total=sum(e['nodata_collision_cells'] for e in own)
+            other=[e for e in collisions if (e.get('role') or 'output')!=first_role]
+            if first_role=='input_declared':
+                error=input_mask_collision_error(first['source'],first['declared_nodata'],first_count,entries)
+            elif first_role=='input_mask_revival':
+                error=mask_revival_error(first,entries)
+            else:
+                error=nodata_collision_error(first['source'],output_nodata_of(c),first_count,entries)
+            if len(collisions)>1:
+                detail=error.detail
+                extra=(f' ほか {len(collisions)-1} 件の入力でも衝突が検出されています'
+                       '（詳細は input_report.json の nodata_value_collisions と run.json の failure_detail）。')
+                if len(own)>1:
+                    extra+=(f' なお、見出しと同種の衝突の小計は全入力で {own_total} 件です'
+                            '（見出しの件数は先頭の入力ファイル分のみ）。')
+                if other:
+                    by_role={role:sum(e['nodata_collision_cells'] for e in other if e.get('role')==role)
+                             for role in ('output','input_declared','input_mask_revival')}
+                    if by_role['output']:
+                        extra+=f" なお、出力NoData値との衝突も {by_role['output']} 件あります（詳細は同じ failure_detail）。"
+                    if by_role['input_declared']:
+                        label=('入力NoData（source_nodata上書きを含む）' if any(
+                            e.get('role')=='input_declared' and e.get('effective_source_nodata_origin')=='override'
+                            for e in other) else '入力の宣言NoData')
+                        extra+=f" なお、{label}近傍の衝突も {by_role['input_declared']} 件あります（詳細は同じ failure_detail）。"
+                    if by_role['input_mask_revival']:
+                        extra+=f" なお、明示マスク無効セルの復活リスクも {by_role['input_mask_revival']} 件あります（詳細は同じ failure_detail）。"
+                error=NoDataCollisionError(str(error)+extra)
+                error.detail=detail
+            raise error
         report.update(status='completed',prepared_rasters=outputs);save()
         return {**c,'inputs':outputs,'source_nodata':None},report
     except BaseException as exc:
-        report.update(status='cancelled' if feedback is not None and feedback.isCanceled() else 'failed',error=str(exc));save();raise
+        fold_notes()
+        if isinstance(exc,NoDataCollisionError):
+            _record_input_safety_stop(report,exc,save_report,feedback)
+        else:
+            report.update(status='cancelled' if feedback is not None and feedback.isCanceled() else 'failed',error=str(exc));save()
+        raise

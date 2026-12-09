@@ -4,9 +4,13 @@ import json,uuid,platform
 import numpy as np
 import processing
 from osgeo import gdal
-from qgis.core import Qgis
+from qgis.core import Qgis, QgsApplication
 from dem_map_sheets.version import VERSION
-assert VERSION=='0.2.1-rc4', 'rc4をインストールしQGISを再起動してください: '+VERSION
+EXPECTED_VERSION = '0.3.0'
+if VERSION != EXPECTED_VERSION:
+    raise RuntimeError(f'検証対象は v{EXPECTED_VERSION} です。現在: v{VERSION}')
+if not QgsApplication.processingRegistry().algorithmById('demmapsheets:create'):
+    raise RuntimeError('DEM Map Sheets の Processing アルゴリズム demmapsheets:create が登録されていません')
 ROOT=Path(__file__).resolve().parent
 session=ROOT/'qgis_results'/uuid.uuid4().hex[:8];session.mkdir(parents=True)
 results=[]

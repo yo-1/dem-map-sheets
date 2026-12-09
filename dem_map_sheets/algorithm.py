@@ -11,7 +11,7 @@ from qgis.core import (
     QgsProcessingParameterBoolean, QgsProcessingParameterFolderDestination,
     QgsProcessingParameterFile, QgsProcessingParameterString, QgsMessageLog,
     QgsProcessingOutputRasterLayer, QgsProcessingOutputFolder,
-    QgsProcessingOutputFile, QgsVariantUtils,
+    QgsProcessingOutputFile, QgsProcessingOutputString, QgsVariantUtils,
 )
 
 
@@ -60,6 +60,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterString('VERTICAL','標高基準の追加入力（選択より優先）',defaultValue='',optional=True))
         self.addParameter(QgsProcessingParameterNumber('NODATA','入力NoData値（空欄は入力定義を使用）',
             QgsProcessingParameterNumber.Type.Double, optional=True))
+        self.addParameter(QgsProcessingParameterNumber('OUTPUT_NODATA','出力DEMのNoData値',
+            QgsProcessingParameterNumber.Type.Double, defaultValue=-9999.0))
         self.addParameter(QgsProcessingParameterEnum('MERGE_PRIORITY','重複時の優先順',
             ['後に並ぶ入力を優先','先に並ぶ入力を優先','自動判定（計測年度→精度→グラウンド点密度→2500図郭充足率）'],defaultValue=2))
         self.addParameter(QgsProcessingParameterFile('PRIORITY_METADATA','自動優先用メタデータCSV/JSON（任意）',
@@ -104,12 +106,17 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         self.addOutput(QgsProcessingOutputFolder('SOURCE_DEMS','入力別GeoTIFF DEM'))
         self.addOutput(QgsProcessingOutputFolder('XYZ_FOLDER','TerrainRGB XYZフォルダー'))
         self.addOutput(QgsProcessingOutputFile('MANIFEST','処理記録 run.json'))
+        self.addOutput(QgsProcessingOutputString('SHARED_MANIFEST_REFERENCE','共有用 manifest の実行参照'))
 
     def processAlgorithm(self, parameters, context, feedback):
         from osgeo import gdal, osr
         from .engine.input_sources import explicit_file_parameter
-        from .engine.dem_pipeline import run
+        from .engine.dem_pipeline import (NoDataCollisionError, run, _identity,
+                                          _warn_processing)
         from .engine.terrainrgb import write_terrainrgb_xyz
+        from .engine.run_record import finalize_run_record
+        from .engine.run_manifest import failure_code, publish_manifest
+        from .engine.provenance import add_output_file
         # GDAL exceptions are scoped inside engine run() (W-13); the
         # plugin must not flip the process-global setting for QGIS.
         mode=['raster','gsi','text','lidar','forest'][self.parameterAsEnum(parameters,'INPUT_TYPE',context)]
@@ -140,7 +147,8 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         c=dict(inputs=paths,input_type=mode,recursive=self.parameterAsBool(parameters,'RECURSIVE',context),
             normalize_rasters=True,input_crs=source_crs.toWkt() if source_set else '',target_crs=target.toWkt(),
             vertical_reference=vertical,cell_size=self.parameterAsDouble(parameters,'CELL',context),
-            source_nodata=nd,max_pixels=25000000,max_input_pixels=25000000,max_input_files=100000,
+            source_nodata=nd,output_nodata=self.parameterAsDouble(parameters,'OUTPUT_NODATA',context),
+            max_pixels=25000000,max_input_pixels=25000000,max_input_files=100000,
             lidar_mode=['classified','ground_only','auto'][self.parameterAsEnum(parameters,'LIDAR_MODE',context)],
             ground_classes=classes,pdal_path=self.parameterAsFile(parameters,'PDAL',context),
             point_method=['idw','mean','min'][self.parameterAsEnum(parameters,'POINT_METHOD',context)],
@@ -163,39 +171,67 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         grid_ref=self.parameterAsEnum(parameters,'FOREST_GRID_REF',context)
         if grid_ref in (1,2):
             c['forest_grid_coordinate_reference']=['center','upper_left'][grid_ref-1]
+        try:c['qgis_version']=Qgis.version()
+        except Exception:pass  # nosec B110: 版取得はベストエフォート。失敗時はキー省略が仕様
         feedback.pushInfo(f'DEM Map Sheets v{VERSION}: 入力変換を開始します。')
+        c['_defer_shared_manifest']=True
+        post_process=False
         try:
             manifest=run(c,result_dir,gdal,osr,feedback)
+            post_process=True
+            trusted_identity=c.get('_result_dir_identity')
+            if trusted_identity is None or _identity(result_dir)!=trusted_identity:
+                raise OSError('結果フォルダーの所有を確認できません')
             xyz=''
             if self.parameterAsBool(parameters,'TERRAINRGB',context):
                 xyz=str(result_dir/'03_terrainrgb_xyz')
                 info=write_terrainrgb_xyz(manifest['merged_dem'],xyz,
                     self.parameterAsInt(parameters,'XYZ_MIN',context),self.parameterAsInt(parameters,'XYZ_MAX',context),
-                    self.parameterAsInt(parameters,'XYZ_LIMIT',context),gdal,osr,feedback)
+                    self.parameterAsInt(parameters,'XYZ_LIMIT',context),gdal,osr,feedback,
+                    nodata=manifest['output_nodata'])
                 manifest['terrainrgb_xyz']=info
-                (result_dir/'run.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+                # タイル本体は数が多いため xyz.json のみハッシュする（初版の制約）
+                xyz_meta=Path(xyz)/'xyz.json'
+                if xyz_meta.is_file():add_output_file(manifest,result_dir,xyz_meta,feedback.isCanceled)
+                if _identity(result_dir)!=trusted_identity:
+                    raise OSError('結果フォルダーの所有を確認できません')
+                (result_dir/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
             feedback.setProgress(100)
+            reference = publish_manifest(result_dir, trusted_identity, manifest,
+                             warn=lambda message: _warn_processing(feedback, message))
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
-                    'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json')}
+                    'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json'),
+                    'SHARED_MANIFEST_REFERENCE':json.dumps(reference) if reference is not None else ''}
         except Exception as exc:
             # Recording the failure must never mask the original
-            # exception (M-1b): a corrupt run.json or an unwritable
-            # result directory falls back silently.
+            # exception (M-1b), even if run.json is corrupt or unwritable.
             try:
-                result_dir.mkdir(parents=True,exist_ok=True)
+                # Engine failures own their own record. A path created or
+                # replaced after the call is never safe for a GUI-layer write.
+                trusted_identity=c.get('_result_dir_identity')
+                if trusted_identity is None or _identity(result_dir)!=trusted_identity:
+                    raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
                 record=result_dir/'run.json'
                 try:
                     failed=json.loads(record.read_text(encoding='utf-8')) if record.exists() else {'merge_priority':c['merge_priority']}
                 except Exception:
                     failed={'merge_priority':c['merge_priority']}
-                failed.update(status='cancelled' if feedback.isCanceled() else 'failed',error=str(exc))
-                record.write_text(json.dumps(failed,ensure_ascii=False,indent=2),encoding='utf-8')
+                cancelled=feedback.isCanceled() and not isinstance(exc, NoDataCollisionError)
+                failed.update(status='cancelled' if cancelled else 'failed',error=str(exc))
+                if _identity(result_dir)!=trusted_identity:
+                    raise OSError('結果フォルダーの所有を確認できないため、追加の失敗記録を省略しました')
+                record.write_text(json.dumps(finalize_run_record(failed),ensure_ascii=False,indent=2),encoding='utf-8')
+                publish_manifest(result_dir, trusted_identity, failed,
+                                 failure_code(failed['status'], exc, post_process=post_process),
+                                 warn=lambda message: _warn_processing(feedback, message))
             except Exception as record_exc:
                 # The original exception still takes precedence, but the
                 # recording failure itself is logged, not silent (r4).
+                message=f'失敗記録を run.json へ保存できませんでした: {record_exc}'
+                _warn_processing(feedback, message)
                 try:
                     QgsMessageLog.logMessage(
-                        f'失敗記録を run.json へ保存できませんでした: {record_exc}',
+                        message,
                         'DEM Map Sheets', Qgis.MessageLevel.Warning)
                 except Exception:
                     # The message log itself failed; stderr is the
