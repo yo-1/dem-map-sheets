@@ -1,186 +1,196 @@
-"""Shared manifest disclosure and publication checks without QGIS."""
+"""Sharing contract and descriptor-bound publication regressions."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-from pathlib import Path
-import tempfile
 import os
-import subprocess
+from pathlib import Path
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
-from dem_map_sheets.engine import run_manifest
-from dem_map_sheets.engine.input_sources import InputNotFoundError, NoDataCollisionError
+from dem_map_sheets.engine import run_manifest as shared
+from dem_map_sheets.engine.input_sources import NoDataCollisionError
 
 
 class SharedManifestTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name) / 'run'
-        self.root.mkdir()
-        info = self.root.stat()
-        self.identity = info.st_dev, info.st_ino
-        self.path = self.root / run_manifest.MANIFEST_NAME
+        self.base = Path(temp.name)
+        self.root = self.fresh('run')
         self.warnings = []
-        self.internal = self.root / 'run.json'
-        self.internal.write_text('internal evidence', encoding='utf-8')
 
-    def publish(self, record, code=None):
-        run_manifest.publish_manifest(
-            self.root, self.identity, record, code, warn=self.warnings.append)
-        self.assertEqual(self.internal.read_text(encoding='utf-8'), 'internal evidence')
-        return json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else None
+    def fresh(self, name):
+        root = self.base / name
+        root.mkdir()
+        (root / 'run.json').write_text('private original', encoding='utf-8')
+        return root
 
-    def complete(self, outputs=()):
-        return {
-            'status': 'completed', 'merged_dem': 'private', 'source_dems': [],
-            'work_retained': 'none', 'provenance': {'outputs': list(outputs)}
-        }
+    def publish(self, record, root=None, code=None):
+        root = root or self.root
+        info = root.stat()
+        return shared.publish_manifest(root, (info.st_dev, info.st_ino), record, code,
+                                       warn=self.warnings.append)
 
-    def test_allowlist_validates_names_and_values(self):
-        output = self.root / '02_merged_dem.tif'
-        output.write_bytes(b'dem')
-        digest = hashlib.sha256(b'dem').hexdigest()
-        private = [r'C:\Users\PRIVATE~1\secret.tif', r'\\server\秘密\secret.tif',
-                   'https://example.org/?token=private', '/home/private/secret.tif',
-                   '../private', '01_source_dem/private.tif']
+    def complete(self, outputs=None):
+        return {'status': 'completed', 'merged_dem': 'private', 'source_dems': [],
+                'work_retained': 'none', 'provenance': {'outputs': outputs or []}}
+
+    def require_supported(self):
+        if sys.platform != 'linux':
+            self.skipTest('Linux publication backend')
+
+    def test_unverified_backend_denies_before_path_operations(self):
+        legacy = self.root / shared.MANIFEST_NAME
+        legacy.write_text('{"shareable": true}', encoding='utf-8')
+        identity = self.root.stat()
+        with mock.patch.object(shared.sys, 'platform', 'win32'), mock.patch.object(
+                shared, '_directory') as directory:
+            result = shared.publish_manifest(
+                self.root, (identity.st_dev, identity.st_ino), self.complete(),
+                warn=self.warnings.append)
+        directory.assert_not_called()
+        self.assertIsNone(result)
+        self.assertTrue(self.warnings)
+        self.assertEqual(legacy.read_text(encoding='utf-8'), '{"shareable": true}')
+
+    def test_legacy_manifest_retained_without_a_reference(self):
+        self.require_supported()
+        legacy = self.root / shared.MANIFEST_NAME
+        legacy.write_bytes(b'{"shareable":true}')
+        with mock.patch.object(shared.os, 'unlink', side_effect=PermissionError('locked')) as remove:
+            self.assertIsNone(self.publish(self.complete()))
+        remove.assert_not_called()
+        self.assertEqual(legacy.read_bytes(), b'{"shareable":true}')
+        self.assertIn('旧 run_manifest.json', self.warnings[0])
+        self.assertFalse((self.root / 'shared').exists())
+
+    def test_allowlist_receipt_and_verified_artifact(self):
+        self.require_supported()
+        artifact = self.root / '02_merged_dem.tif'
+        artifact.write_bytes(b'good')
+        digest = hashlib.sha256(b'good').hexdigest()
+        secret = r'C:\Users\PRIVATE~1\秘密?token=private'
         record = self.complete([
-            dict(path=name, sha256=digest, bytes=3)
-            for name in [output.name, *private, 'run_manifest.json', '03_terrainrgb_xyz/0/0/0.png']
+            {'path': name, 'bytes': 4, 'sha256': digest}
+            for name in (artifact.name, secret, '../external', 'run_manifest.json',
+                         '03_terrainrgb_xyz/0/0/0.png')
         ])
-        record.update(error=private[0], failure_detail=private, work_dir=private[1],
-                      qa_status='passed', target_crs=private[2], vertical_reference=private[3],
-                      cell_size=1.0, output_nodata=-32768, source_count=1,
-                      merge_priority='auto', warnings=['all_nodata_output', *private])
-        record['provenance']['environment'] = {
-            'python': '3.12.2', 'qgis': '3.44.15-private', 'commit': 'a' * 40,
-            'host': private[0], 'gdal': '3.13.3', 'pdal': 'pdal 2.10.2',
-        }
-        result = self.publish(record)
+        record.update(error=secret, failure_detail=[secret], target_crs='EPSG:6677',
+                      vertical_reference='測地成果2011（標高）',
+                      warnings=['all_nodata_output', secret])
+        ref = self.publish(record)
         self.assertEqual(self.warnings, [])
-        self.assertEqual(result, {
-            'schema_version': 1, 'status': 'completed', 'shareable': True,
-            'qa_status': 'not_evaluated', 'failure_code': None, 'cell_size': 1.0,
-            'output_nodata': -32768, 'source_count': 1, 'merge_priority': 'auto',
-            'environment': {'python': '3.12.2', 'commit': 'a' * 40,
-                            'gdal': '3.13.3', 'pdal': 'pdal 2.10.2'},
-            'warnings': ['all_nodata_output'],
-            'outputs': [{'path': output.name, 'sha256': digest, 'bytes': 3}],
-        })
-        for value in private:
-            self.assertNotIn(value, json.dumps(result, ensure_ascii=False))
-        self.assertEqual(self.warnings, [])
+        self.assertEqual(set(ref), {'run_id', 'path', 'sha256', 'bytes'})
+        result = shared.verify_publication(self.root, ref)
+        self.assertEqual((result['run_id'], result['schema_version'], result['qa_status']),
+                         (ref['run_id'], 1, 'not_evaluated'))
+        self.assertEqual(result['vertical_reference'], 'jgd2011_height')
+        self.assertEqual(result['warnings'], ['all_nodata_output'])
+        self.assertEqual([f['path'] for f in result['outputs']], [artifact.name])
+        self.assertNotIn('private', json.dumps(result))
+        self.assertEqual((self.root / 'run.json').read_text(encoding='utf-8'), 'private original')
+        with self.assertRaises(ValueError):
+            shared.verify_publication(self.root, {**ref, 'path': 'run_manifest.json'})
+        artifact.write_bytes(b'evil')
+        with self.assertRaises(OSError):
+            shared.verify_publication(self.root, ref)
 
-    def test_windows_path_and_open_file_identifiers_need_not_have_same_format(self):
-        from types import SimpleNamespace
-        path = SimpleNamespace(st_dev=5, st_ino=123456, st_nlink=1, st_size=3)
-        opened = SimpleNamespace(st_dev=0, st_ino=0, st_nlink=0, st_size=3)
-        self.assertTrue(run_manifest._opened_output_matches(path, opened, 3, windows=True))
-        self.assertFalse(run_manifest._opened_output_matches(path, opened, 3, windows=False))
-        self.assertFalse(run_manifest._opened_output_matches(path, opened, 4, windows=True))
-
-    def test_final_status_and_typed_failure_codes(self):
+    def test_failed_and_cancelled_are_diagnostic_only(self):
+        self.require_supported()
+        for status, code in (('failed', 'input_mask_revival'), ('cancelled', 'cancelled')):
+            root = self.fresh(status)
+            self.assertIsNone(self.publish({'status': status, 'outputs_present': []}, root, code))
+            paths = list(root.glob('shared/*/run_manifest.json'))
+            self.assertEqual(len(paths), 1)
+            result = json.loads(paths[0].read_text(encoding='utf-8'))
+            self.assertEqual((result['shareable'], result['failure_code']), (False, code))
+        self.assertIsNone(self.publish({'status': 'failed'}))
+        self.assertFalse((self.root / 'shared').exists())
         collision = NoDataCollisionError('private')
-        collision.detail = [{'role': 'input_mask_revival', 'source': 'secret'}]
-        for exception, code in ((collision, 'input_mask_revival'),
-                                (NoDataCollisionError('private'), 'nodata_collision'),
-                                (InputNotFoundError('private'), 'input_not_found'),
-                                (ValueError('nodata_collision'), 'unknown')):
-            with self.subTest(code=code):
-                record = self.complete()
-                record.update(status='failed', error='private')
-                record['provenance']['status'] = 'complete'
-                result = self.publish(record, run_manifest.failure_code('failed', exception))
-                self.assertEqual((result['status'], result['shareable'], result['failure_code']),
-                                 ('failed', False, code))
-                self.assertEqual(result['outputs'], [])
-        cancelled = self.publish({'status': 'cancelled', 'outputs_present': []}, 'unknown')
-        self.assertEqual((cancelled['shareable'], cancelled['failure_code']), (False, 'cancelled'))
+        collision.detail = [{'role': 'input_mask_revival'}]
+        self.assertEqual(shared.failure_code('failed', collision), 'input_mask_revival')
 
-    def test_minimal_or_missing_record_removes_stale_manifest(self):
-        self.path.write_text('stale', encoding='utf-8')
-        self.assertIsNone(self.publish({'status': 'failed', 'error': 'ignored'}))
-        self.path.write_text('stale', encoding='utf-8')
-        self.internal.unlink()
-        run_manifest.publish_manifest(self.root, self.identity, self.complete(), warn=self.warnings.append)
-        self.assertFalse(self.path.exists())
-        self.assertEqual(len(self.warnings), 1)
+    def test_non_overwriting_commit_failure_returns_no_reference(self):
+        self.require_supported()
+        with mock.patch.object(shared.os, 'link', side_effect=PermissionError('denied')):
+            self.assertIsNone(self.publish(self.complete()))
+        self.assertTrue(self.warnings)
+        self.assertEqual(list(self.root.glob('shared/*/*')), [])
 
-    def test_write_failure_leaves_no_stale_manifest_and_keeps_status(self):
-        self.path.write_text('stale', encoding='utf-8')
-        record = self.complete()
-        with mock.patch.object(run_manifest.os, 'replace', side_effect=PermissionError('denied')):
-            self.assertIsNone(self.publish(record))
-        self.assertEqual(record['status'], 'completed')
-        self.assertEqual(list(self.root.iterdir()), [self.internal])
-        self.assertEqual(len(self.warnings), 1)
+    def test_ancestor_replacement_after_commit_has_no_reference(self):
+        self.require_supported()
+        original = self.base / 'moved'
+        commit = shared._commit_generation
 
-    def test_replaced_root_never_receives_a_manifest(self):
-        self.root.rename(self.root.with_name('original'))
-        self.root.mkdir()
-        self.internal.write_text('external evidence', encoding='utf-8')
-        run_manifest.publish_manifest(self.root, self.identity, self.complete(), warn=self.warnings.append)
-        self.assertFalse(self.path.exists())
-        self.assertEqual(self.internal.read_text(encoding='utf-8'), 'external evidence')
-        self.assertEqual(len(self.warnings), 1)
+        def moved_after_commit(fd, payload):
+            commit(fd, payload)
+            self.root.rename(original)
+            self.root.mkdir()
 
-    def test_symlinked_output_directory_rejects_publication(self):
-        external = self.root.with_name('external')
-        external.mkdir()
-        product = external / 'dem_00001.tif'
-        product.write_bytes(b'dem')
-        try:
-            (self.root / '01_source_dem').symlink_to(external, target_is_directory=True)
-        except OSError as exc:
-            self.skipTest(f'symlink unavailable: {exc}')
-        record = self.complete([{
-            'path': '01_source_dem/dem_00001.tif',
-            'sha256': hashlib.sha256(b'dem').hexdigest(), 'bytes': 3
-        }])
+        with mock.patch.object(shared, '_commit_generation', moved_after_commit):
+            self.assertIsNone(self.publish(self.complete()))
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertTrue(self.warnings)
+
+    def test_symlink_cannot_redirect_artifact_or_generation(self):
+        self.require_supported()
+        outside = self.fresh('outside')
+        (outside / 'dem_00001.tif').write_bytes(b'file')
+        (self.root / '01_source_dem').symlink_to(outside, target_is_directory=True)
+        record = self.complete([{'path': '01_source_dem/dem_00001.tif', 'bytes': 4,
+                                 'sha256': hashlib.sha256(b'file').hexdigest()}])
         self.assertIsNone(self.publish(record))
-        self.assertEqual(product.read_bytes(), b'dem')
-        self.assertEqual(len(self.warnings), 1)
+        (self.root / 'shared').symlink_to(outside, target_is_directory=True)
+        self.assertIsNone(self.publish(self.complete()))
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['dem_00001.tif', 'run.json'])
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows junction required')
-    def test_junction_output_directory_rejects_publication(self):
-        external = self.root.with_name('external')
-        external.mkdir()
-        product = external / 'dem_00001.tif'
-        product.write_bytes(b'dem')
-        junction = self.root / '01_source_dem'
-        subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(junction), str(external)],
-                       check=True, capture_output=True)
-        self.addCleanup(junction.rmdir)
-        record = self.complete([{
-            'path': '01_source_dem/dem_00001.tif',
-            'sha256': hashlib.sha256(b'dem').hexdigest(), 'bytes': 3
-        }])
-        self.assertIsNone(self.publish(record))
-        self.assertEqual(product.read_bytes(), b'dem')
-        self.assertEqual(len(self.warnings), 1)
+    def test_generation_replacement_before_open_is_refused(self):
+        self.require_supported()
+        outside = self.fresh('other')
+        original = shared._directory
 
-    def test_engine_publishes_success_and_typed_failure(self):
+        def find_directory(name, parent=None):
+            if name == 'shared' and parent is not None:
+                (self.root / 'shared').rename(self.root / 'detached')
+                (self.root / 'shared').symlink_to(outside, target_is_directory=True)
+            return original(name, parent)
+
+        with mock.patch.object(shared, '_directory', find_directory):
+            self.assertIsNone(self.publish(self.complete()))
+        self.assertEqual([path.name for path in outside.iterdir()], ['run.json'])
+        self.assertTrue(self.warnings)
+
+    def test_parallel_publications_do_not_reuse_generations(self):
+        self.require_supported()
+        other = self.fresh('second')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(lambda root: self.publish(self.complete(), root),
+                                     (self.root, other))
+        self.assertNotEqual(first['run_id'], second['run_id'])
+        with self.assertRaises(OSError):
+            shared.verify_publication(other, first)
+        self.assertIsNone(self.publish(self.complete()))
+        self.assertTrue(shared.verify_publication(self.root, first)['shareable'])
+
+    def test_engine_api_preserves_legacy_record_and_rejects_existing_root(self):
         from dem_map_sheets.engine import dem_pipeline
-        from dem_map_sheets.tests.test_run_provenance_hash import ProvenanceRunTests
+        from dem_map_sheets.tests.test_run_provenance_hash import ProvenanceRunTests, gdal, osr
 
-        if getattr(ProvenanceRunTests, '__unittest_skip__', False):
-            self.skipTest('GDAL required')
         fixture = ProvenanceRunTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        out, internal, error = fixture._run('shared', [fixture.a, fixture.b])
-        self.assertIsNone(error)
-        shared = json.loads((out / run_manifest.MANIFEST_NAME).read_text(encoding='utf-8'))
-        self.assertEqual((shared['status'], shared['shareable']), ('completed', True))
-        self.assertEqual(len(shared['outputs']), 3)
-        self.assertEqual(internal['schema_version'], 1)
-        self.assertNotIn('shareable', internal)
-        collision = NoDataCollisionError('private')
-        collision.detail = [{'role': 'input_mask_revival'}]
-        with mock.patch.object(dem_pipeline, 'prepare_inputs', side_effect=collision):
-            out, internal, error = fixture._run('shared_failed', [fixture.a])
-        self.assertIs(error, collision)
-        shared = json.loads((out / run_manifest.MANIFEST_NAME).read_text(encoding='utf-8'))
-        self.assertEqual((shared['status'], shared['shareable'], shared['failure_code']),
-                         ('failed', False, 'input_mask_revival'))
-        self.assertEqual(internal['failure_detail'], collision.detail)
+        out = fixture.root / 'api'
+        config = fixture._cfg([fixture.a])
+        internal, reference = dem_pipeline.run_with_publication(config, out, gdal, osr)
+        self.assertEqual(internal['status'], 'completed')
+        self.assertEqual(json.loads((out / 'run.json').read_text(encoding='utf-8')), internal)
+        if sys.platform == 'linux':
+            self.assertTrue(shared.verify_publication(out, reference)['shareable'])
+        else:
+            self.assertIsNone(reference)
+            self.assertFalse((out / 'shared').exists())
+        with self.assertRaises((OSError, ValueError)):
+            dem_pipeline.run(config, out, gdal, osr)
+        self.assertEqual(json.loads((out / 'run.json').read_text(encoding='utf-8')), internal)

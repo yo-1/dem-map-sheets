@@ -1,5 +1,5 @@
 """Publish a shareable allowlist alongside the internal processing record."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import math
@@ -7,11 +7,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import uuid
 
 from .input_sources import InputNotFoundError, NoDataCollisionError
 
 MANIFEST_NAME = 'run_manifest.json'
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+REFERENCE_KEYS = frozenset(('run_id', 'path', 'sha256', 'bytes'))
 OUTPUT_NAME = (
     r'01_source_dem/dem_[0-9]{5,}\.tif|02_merged_dem\.tif|'
     r'02_merged_sheets/(?:0[1-9]|1[0-9])[A-T][A-H][0-9]{2}[1-4]\.tif|'
@@ -53,105 +56,107 @@ def _matches(pattern, value):
     return isinstance(value, str) and len(value) <= 64 and re.fullmatch(pattern, value, re.ASCII)
 
 
-def _checked_stat(path, *, directory):
-    info = path.lstat()
-    correct_kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
-    reparse = getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    if not correct_kind or reparse:
-        raise OSError('unsafe shared manifest path')
-    return info
+@contextmanager
+def _directory(name, parent=None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
-def _check_root(root, identity):
-    if identity is None or '..' in root.parts:
-        raise OSError('shared manifest root ownership cannot be confirmed')
-    for ancestor in reversed(root.parents):
-        _checked_stat(ancestor, directory=True)
-    info = _checked_stat(root, directory=True)
-    if (info.st_dev, info.st_ino) != identity:
-        raise OSError('shared manifest root was replaced')
+def _mount(fd):
+    with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as stream:
+        for line in stream:
+            if line.startswith('mnt_id:'):
+                return line.split()[1]
+    raise OSError('cannot verify mount identity')
+
+
+def _local_filesystem(fd):
+    mount = _mount(fd)
+    with open('/proc/self/mountinfo', encoding='utf-8') as stream:
+        for line in stream:
+            before, after = line.split(' - ', 1)
+            if before.split()[0] == mount and after.split()[0] in ('ext4', 'xfs', 'tmpfs'):
+                return mount
+    raise OSError('出力ファイルシステムの安全性を確認できません')
 
 
 @contextmanager
-def _owned_root(root, identity):
-    _check_root(root, identity)
-    descriptor = None
-    if os.name == 'posix':
-        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if descriptor is not None:
-            info = os.fstat(descriptor)
-            if (info.st_dev, info.st_ino) != identity:
-                raise OSError('shared manifest root was replaced')
-        yield descriptor
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-
-
-def _unlink(root, name, descriptor):
-    try:
-        if descriptor is None:
-            (root / name).unlink()
-        else:
-            os.unlink(name, dir_fd=descriptor)
-    except FileNotFoundError:
-        pass
+def _owned_root(root, identity=None):
+    if sys.platform != 'linux' or not hasattr(os, 'O_TMPFILE'):
+        raise OSError('この環境の安全な共有ファイル操作は検証されていません')
+    if '..' in root.parts:
+        raise OSError('出力パスの所有を確認できません')
+    with ExitStack() as stack:
+        fd = stack.enter_context(_directory(root.anchor))
+        for part in root.parts[1:]:
+            fd = stack.enter_context(_directory(part, fd))
+        info = os.fstat(fd)
+        if identity is not None and (info.st_dev, info.st_ino) != identity:
+            raise OSError('出力フォルダーが置き換えられました')
+        yield fd, _local_filesystem(fd)
 
 
 def _signature(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _opened_output_matches(path_info, file_info, size, *, windows):
-    if path_info.st_nlink != 1 or path_info.st_size != size or file_info.st_size != size:
-        return False
-    # Windows lstat() and the CRT-backed fstat() may use different file
-    # identifiers. Compare each with a later sample from the same API.
-    return windows or os.path.samestat(path_info, file_info)
+def _named_stat(fd, name):
+    return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
-def _verify_output(root, name, size, digest, descriptor):
-    path = root / name
-    parent_fd = None
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    if path.parent != root:
-        _checked_stat(path.parent, directory=True)
-        if descriptor is not None:
-            parent_fd = os.open(path.parent.name, flags | os.O_DIRECTORY, dir_fd=descriptor)
-    try:
-        info = _checked_stat(path, directory=False)
-        directory = parent_fd if parent_fd is not None else descriptor
-        fd = os.open(path if directory is None else path.name, flags, dir_fd=directory)
-        with os.fdopen(fd, 'rb') as stream:
-            opened = os.fstat(stream.fileno())
-            if not _opened_output_matches(info, opened, size, windows=os.name == 'nt'):
-                raise OSError('shared output identity or size changed')
-            computed = hashlib.sha256()
-            for block in iter(lambda: stream.read(1024 * 1024), b''):
-                computed.update(block)
-            if (_signature(opened) != _signature(os.fstat(stream.fileno()))
-                    or computed.hexdigest() != digest
-                    or _signature(info) != _signature(_checked_stat(path, directory=False))):
-                raise OSError('shared output changed after recording')
-    finally:
-        if parent_fd is not None:
-            os.close(parent_fd)
+def _read_verified(fd, name, size, digest, mount, *, collect=False):
+    before = _named_stat(fd, name)
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError('共有ファイルの種別を確認できません')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or
+                opened.st_size != size or not os.path.samestat(before, opened) or
+                _mount(stream.fileno()) != mount):
+            raise OSError('共有ファイルの種別・サイズ・マウントが一致しません')
+        checksum = hashlib.sha256()
+        data = bytearray()
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            checksum.update(block)
+            if collect:
+                data.extend(block)
+        if (checksum.hexdigest() != digest
+                or _signature(opened) != _signature(os.fstat(stream.fileno()))
+                or _signature(opened) != _signature(_named_stat(fd, name))):
+            raise OSError('共有ファイルが記録後に変更されました')
+        return bytes(data)
 
 
-def _outputs(record, root, descriptor):
+def _verify_output(name, size, digest, descriptor, mount):
+    components = name.split('/')
+    if len(components) == 1:
+        _read_verified(descriptor, name, size, digest, mount)
+        return
+    with _directory(components[0], descriptor) as child:
+        if _mount(child) != mount:
+            raise OSError('成果物が別のマウントにあります')
+        _read_verified(child, components[1], size, digest, mount)
+        if not os.path.samestat(os.fstat(child), _named_stat(descriptor, components[0])):
+            raise OSError('成果物のフォルダーが置き換えられました')
+
+
+def _outputs(record, descriptor, mount):
     output = {}
     for item in record.get('provenance', {}).get('outputs', []):
         name, digest, size = item.get('path'), item.get('sha256'), item.get('bytes')
         if not (_matches(OUTPUT_NAME, name) and _matches(r'[0-9a-f]{64}', digest)
                 and type(size) is int and size >= 0):
             continue
-        _verify_output(root, name, size, digest, descriptor)
+        _verify_output(name, size, digest, descriptor, mount)
         output[name] = {'path': name, 'sha256': digest, 'bytes': size}
     return [output[name] for name in sorted(output)]
 
 
-def _build(record, root, code, descriptor):
+def _build(record, code, descriptor, mount):
     status = record['status']
     if status == 'completed':
         if not all(key in record for key in ('merged_dem', 'source_dems', 'work_retained')):
@@ -187,38 +192,119 @@ def _build(record, root, code, descriptor):
     result['environment'] = {key: environment[key] for key, pattern in VERSIONS.items()
                              if _matches(pattern, environment.get(key))}
     result['warnings'] = [key for key in WARNING_CODES if key in record.get('warnings', ())]
-    result['outputs'] = _outputs(record, root, descriptor) if result['shareable'] else []
+    result['outputs'] = _outputs(record, descriptor, mount) if result['shareable'] else []
     return result
 
 
-def publish_manifest(out, identity, record, code=None, *, warn):
-    """Atomically publish from a finalized internal record, or warn on failure."""
-    root = Path(out).absolute()
-    temp = '.run_manifest-' + uuid.uuid4().hex
+def _reject_legacy(fd):
     try:
-        with _owned_root(root, identity) as descriptor:
-            # Invalidate a stale publication before reading/building a new one.
-            _unlink(root, MANIFEST_NAME, descriptor)
-            _checked_stat(root / 'run.json', directory=False)
-            data = _build(record, root, code, descriptor)
+        _named_stat(fd, MANIFEST_NAME)
+    except FileNotFoundError:
+        return
+    raise OSError('旧 run_manifest.json が残っています。今回の共有参照はありません')
+
+
+def _generation_path(run_id):
+    return f'shared/{run_id}/{MANIFEST_NAME}'
+
+
+@contextmanager
+def _new_private_directory(name, parent, mount):
+    os.mkdir(name, 0o700, dir_fd=parent)
+    expected = _named_stat(parent, name)
+    with _directory(name, parent) as fd:
+        info = os.fstat(fd)
+        if (not os.path.samestat(expected, info) or _mount(fd) != mount
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise OSError('共有フォルダーの所有を確認できません')
+        yield fd
+
+
+def _commit_generation(fd, payload):
+    # Publish the same anonymous inode whose contents were written.
+    # linkat through the kernel's fd alias is non-overwriting.
+    flags = os.O_WRONLY | os.O_TMPFILE
+    with os.fdopen(os.open('.', flags, 0o600, dir_fd=fd), 'wb') as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.link(f'/proc/self/fd/{stream.fileno()}', MANIFEST_NAME,
+                dst_dir_fd=fd, follow_symlinks=True)
+
+
+def publish_manifest(out, identity, record, code=None, *, warn):
+    """Return a success-only reference for this run's verified publication."""
+    root = Path(out).absolute()
+    try:
+        if identity is None:
+            raise OSError('出力フォルダーの所有を確認できません')
+        with _owned_root(root, identity) as (fd, mount):
+            _reject_legacy(fd)
+            root_info = os.fstat(fd)
+            if root_info.st_uid != os.geteuid() or root_info.st_mode & 0o022:
+                raise OSError('出力フォルダーの書込み権限を安全と判断できません')
+            if not stat.S_ISREG(_named_stat(fd, 'run.json').st_mode):
+                raise OSError('内部記録の種別を確認できません')
+            data = _build(record, code, fd, mount)
             if data is None:
-                return
-            _check_root(root, identity)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-            path = root / temp if descriptor is None else temp
-            fd = os.open(path, flags, 0o600, dir_fd=descriptor)
-            try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    json.dump(data, stream, ensure_ascii=True, allow_nan=False, indent=2)
-                    stream.write('\n')
-                _check_root(root, identity)
-                if descriptor is None:
-                    os.replace(root / temp, root / MANIFEST_NAME)
-                else:
-                    os.replace(temp, MANIFEST_NAME, src_dir_fd=descriptor, dst_dir_fd=descriptor)
-            finally:
-                if descriptor is None:
-                    _check_root(root, identity)
-                _unlink(root, temp, descriptor)
+                return None
+            run_id = uuid.uuid4().hex
+            data['run_id'] = run_id
+            payload = (json.dumps(data, ensure_ascii=True, allow_nan=False, indent=2) + '\n').encode('ascii')
+            if len(payload) > MAX_MANIFEST_BYTES:
+                raise OSError('共有用ファイルのサイズ上限を超えました')
+            # The engine reserves each result root exclusively with mkdir.
+            with _new_private_directory('shared', fd, mount) as shared:
+                with _new_private_directory(run_id, shared, mount) as generation:
+                    _commit_generation(generation, payload)
+                    digest = hashlib.sha256(payload).hexdigest()
+                    with _owned_root(root, identity) as (current, current_mount):
+                        _reject_legacy(current)
+                        if (current_mount != mount or
+                                not os.path.samestat(os.fstat(shared), _named_stat(current, 'shared')) or
+                                not os.path.samestat(os.fstat(generation), _named_stat(shared, run_id))):
+                            raise OSError('共有フォルダーが置き換えられました')
+                        _read_verified(generation, MANIFEST_NAME, len(payload), digest, mount)
+            if data['shareable']:
+                return {'run_id': run_id, 'path': _generation_path(run_id),
+                        'sha256': digest, 'bytes': len(payload)}
     except (OSError, TypeError, ValueError, OverflowError, AttributeError) as exc:
-        warn(f'共有用 run_manifest.json を保存できませんでした: {exc}')
+        warn(f'共有不可（今回の共有参照なし。旧固定名は無効）: {exc}')
+    return None
+
+
+def verify_publication(out, reference):
+    """Validate a trusted invocation's reference and its listed artifacts."""
+    if not isinstance(reference, dict) or reference.keys() != REFERENCE_KEYS:
+        raise ValueError('invalid shared manifest reference')
+    run_id = reference.get('run_id')
+    size = reference.get('bytes')
+    digest = reference.get('sha256')
+    if (not _matches(r'[0-9a-f]{32}', run_id) or reference.get('path') != _generation_path(run_id)
+            or type(size) is not int or not 0 < size <= MAX_MANIFEST_BYTES
+            or not _matches(r'[0-9a-f]{64}', digest)):
+        raise ValueError('invalid shared manifest reference')
+    with _owned_root(Path(out).absolute()) as (fd, mount):
+        _reject_legacy(fd)
+        with _directory('shared', fd) as shared, _directory(run_id, shared) as generation:
+            if _mount(shared) != mount or _mount(generation) != mount:
+                raise OSError('公開世代が別のマウントにあります')
+            data = json.loads(_read_verified(generation, MANIFEST_NAME, size, digest, mount, collect=True))
+            if (data.get('run_id') != run_id or data.get('schema_version') != 1
+                    or data.get('status') != 'completed' or data.get('shareable') is not True):
+                raise ValueError('manifest does not identify a successful publication')
+            for output in data['outputs']:
+                name, output_size, output_digest = output['path'], output['bytes'], output['sha256']
+                if (not _matches(OUTPUT_NAME, name) or type(output_size) is not int or output_size < 0
+                        or not _matches(r'[0-9a-f]{64}', output_digest)):
+                    raise ValueError('invalid shared artifact reference')
+                _verify_output(name, output_size, output_digest, fd, mount)
+            info = os.fstat(fd)
+            with _owned_root(Path(out).absolute(), (info.st_dev, info.st_ino)) as (current, current_mount):
+                _reject_legacy(current)
+                if (current_mount != mount
+                        or not os.path.samestat(os.fstat(shared), _named_stat(current, 'shared'))
+                        or not os.path.samestat(os.fstat(generation), _named_stat(shared, run_id))):
+                    raise OSError('共有フォルダーが置き換えられました')
+                _read_verified(generation, MANIFEST_NAME, size, digest, mount)
+        return data

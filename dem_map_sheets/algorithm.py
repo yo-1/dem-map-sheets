@@ -11,7 +11,7 @@ from qgis.core import (
     QgsProcessingParameterBoolean, QgsProcessingParameterFolderDestination,
     QgsProcessingParameterFile, QgsProcessingParameterString, QgsMessageLog,
     QgsProcessingOutputRasterLayer, QgsProcessingOutputFolder,
-    QgsProcessingOutputFile, QgsVariantUtils,
+    QgsProcessingOutputFile, QgsProcessingOutputString, QgsVariantUtils,
 )
 
 
@@ -106,6 +106,7 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
         self.addOutput(QgsProcessingOutputFolder('SOURCE_DEMS','入力別GeoTIFF DEM'))
         self.addOutput(QgsProcessingOutputFolder('XYZ_FOLDER','TerrainRGB XYZフォルダー'))
         self.addOutput(QgsProcessingOutputFile('MANIFEST','処理記録 run.json'))
+        self.addOutput(QgsProcessingOutputString('SHARED_MANIFEST_REFERENCE','共有用 manifest の実行参照'))
 
     def processAlgorithm(self, parameters, context, feedback):
         from osgeo import gdal, osr
@@ -195,10 +196,11 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
                     raise OSError('結果フォルダーの所有を確認できません')
                 (result_dir/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
             feedback.setProgress(100)
-            publish_manifest(result_dir, trusted_identity, manifest,
+            reference = publish_manifest(result_dir, trusted_identity, manifest,
                              warn=lambda message: _warn_processing(feedback, message))
             return {'MERGED_DEM':manifest['merged_dem'],'SOURCE_DEMS':str(result_dir/'01_source_dem'),
-                    'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json')}
+                    'XYZ_FOLDER':xyz,'MANIFEST':str(result_dir/'run.json'),
+                    'SHARED_MANIFEST_REFERENCE':json.dumps(reference) if reference is not None else ''}
         except Exception as exc:
             # Recording the failure must never mask the original
             # exception (M-1b), even if run.json is corrupt or unwritable.

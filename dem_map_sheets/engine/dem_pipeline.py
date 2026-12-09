@@ -644,6 +644,12 @@ def _path_error(exc,output_dir):
 
 
 def run(config,output_dir,gdal,osr,feedback=None):
+    record, _reference = run_with_publication(config,output_dir,gdal,osr,feedback)
+    return record
+
+
+def run_with_publication(config,output_dir,gdal,osr,feedback=None):
+    # Preserve run() callers while exposing a reference for the current invocation.
     try:
         return _run_scoped(config,output_dir,gdal,osr,feedback)
     except OSError as exc:
@@ -789,6 +795,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
     (out/'run.json').write_text(json.dumps(finalize_run_record(manifest),ensure_ascii=False,indent=2),encoding='utf-8')
     if not config.get('keep_work',False):shutil.rmtree(work,ignore_errors=True)
     if not config.get('_defer_shared_manifest'):
-        publish_manifest(out, config['_result_dir_identity'], manifest,
-                         warn=lambda message: _warn_processing(feedback, message))
-    return manifest
+        reference = publish_manifest(out, config['_result_dir_identity'], manifest,
+                                     warn=lambda message: _warn_processing(feedback, message))
+    else:
+        reference = None
+    return manifest, reference

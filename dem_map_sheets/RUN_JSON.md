@@ -56,22 +56,38 @@ work_retained_bytes, outputs_present`。
 - TerrainRGB はタイル本体をハッシュせず `xyz.json` のみ。
 - `run.json` 自身のハッシュは含めない。`commit` は `build_info.json` がある場合のみ。
 
+## 共有用 manifest（独立 schema_version 1）
 
-## 共有用 run_manifest.json（独立 schema_version 1）
+共有ファイルは今回の実行の `shared/<run_id>/run_manifest.json` に確定します。
+エンジンは内部記録の確定後、QGIS は XYZ を含む後処理と内部記録の確定後に作成します。
+内部 `run.json`、エンジンの `run()` の戻り値、QGIS の `MANIFEST` の意味は従来どおりです。
 
-処理エンジンは内部記録の確定後に生成します。QGIS では XYZ を含む後処理を
-終え、最終状態の内部記録を確定してから原子的に公開します。共有用 JSON は
-許可した項目だけで新たに構築し、内部 run.json のキーと意味は従来どおりです。
-
-- status は内部記録の最終状態です。completed のとき shareable は true、
-  failed または cancelled のとき false です。qa_status は not_evaluated で、
-  shareable が true でも納品品質の合格判定は行いません。
-- 最小限の失敗記録、内部記録が存在しない場合、または安全に公開できない場合は
-  共有用ファイルを生成しません。公開処理の失敗は警告し、処理状態を変更しません。
-- failure_code は成功時 null、それ以外は input_mask_revival、nodata_collision、
-  input_not_found、post_process_failed、cancelled、unknown の固定値です。
-- 数値、固定列挙値、検証済み版・EPSG、既知の出力名とハッシュ・サイズのみを
-  共有します。入力名、エラー本文、診断、PNG タイルは共有用 JSON に含みません。
-  ハッシュを記録しない設定では、ハッシュ付き成果物一覧は空になります。
-- 共有用ファイル自身はハッシュ対象外です。共有には今回の処理が確定した
-  run_manifest.json を使用してください。
+- エンジンで参照を使用する場合は `run_with_publication()` の
+  `(internal_record, reference)` を使います。成功した公開のみ参照を返します。
+  処理が完了しても公開が失敗すると、警告を出して参照を `None` にします。
+- QGIS の `SHARED_MANIFEST_REFERENCE` は今回の参照の JSON 文字列です。
+  共有不可なら空文字列です。既存 `MANIFEST` は内部 `run.json` を示します。
+- 参照のキーは `run_id`、`path`、`sha256`、`bytes` です。
+  `run_id` は128ビット乱数由来の32桁小文字16進数です。共有ファイル内の
+  `run_id` と参照は一致します。成果物の相対パスは世代フォルダーではなく
+  実行ルートから解釈してください。
+- 参照は当該処理結果または信頼できる提供者から取得してください。
+  移送時は参照と成果物の相対配置を一緒に保ち、受け取り側で
+  `verify_publication(実行ルート, 参照)` を呼び出して、世代・ハッシュ・サイズを照合します。
+  この機能は共有 JSON と記載された成果物を、開いたファイルから検証します。
+  ハッシュは提供者の認証には使えません。検証後に別の操作で成果物を開き直す場合は
+  その操作で実体を再確認してください。
+- 旧固定名の存在や JSON 内の `shareable=true`、ファイルの更新日時は、
+  今回の実行の共有証跡になりません。旧固定名を検出すると削除せずに共有を拒否します。
+  既存世代を再利用、上書き、自動削除しません。途中で残った世代も参照がなければ無効です。
+  実行ルートはエンジンが排他的に作成するため、並行実行には別々の実行ルートが必要です。
+- `status` は内部記録の最終状態です。失敗・取消の診断用 JSON には共有参照を発行せず、
+  最小または未生成の内部記録からは共有 JSON を作りません。`qa_status` は
+  `not_evaluated` です。失敗コードは `input_mask_revival`、`nodata_collision`、
+  `input_not_found`、`post_process_failed`、`cancelled`、`unknown` の固定値です。
+- 公開は Linux の ext4、XFS、tmpfs で記述子拘束と匿名ファイルの原子的確定が使える場合に
+  限定します。リンク・別マウントを越える経路、未検証のファイルシステム、Windows では
+  安全側に共有を拒否し、内部処理の結果を保ちます。Windows のネイティブ操作先拘束は
+  実機で立証後に対応します。
+- 共有 JSON は許可リストで構築します。入力名、自由文、内部診断、PNG タイル、
+  共有ファイル自身は成果物ハッシュ一覧に含めません。

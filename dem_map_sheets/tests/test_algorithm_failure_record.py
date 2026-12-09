@@ -10,6 +10,7 @@ it in a QGIS 3.44 environment. Verifies the r4 checklist:
   work_retained, ...) survive algorithm.py's status/error update.
 """
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -254,7 +255,7 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
 
                 def write_tiles(_dem, xyz, *args, **kwargs):
                     path = Path(xyz)
-                    self.assertFalse((path.parent / 'run_manifest.json').exists())
+                    self.assertFalse((path.parent / 'shared').exists())
                     if fail:
                         raise RuntimeError('private post-process exception')
                     path.mkdir()
@@ -266,14 +267,24 @@ class AlgorithmFailureRecordTests(unittest.TestCase):
                     if fail:
                         self._run_expecting_failure(algo, params)
                     else:
-                        algo.processAlgorithm(params, QgsProcessingContext(), QgsProcessingFeedback())
+                        processing_result = algo.processAlgorithm(params, QgsProcessingContext(), QgsProcessingFeedback())
                 root = self._only_result_dir(parent)
-                result = json.loads((root / 'run_manifest.json').read_text(encoding='utf-8'))
+                paths = list(root.glob('shared/*/run_manifest.json'))
+                if sys.platform != 'linux':
+                    self.assertFalse(paths)
+                    if not fail:
+                        self.assertEqual(processing_result['SHARED_MANIFEST_REFERENCE'], '')
+                    continue
+                self.assertEqual(len(paths), 1)
+                result = json.loads(paths[0].read_text(encoding='utf-8'))
                 if fail:
                     self.assertEqual((result['status'], result['shareable'], result['failure_code']),
                                      ('failed', False, 'post_process_failed'))
                     self.assertEqual(result['outputs'], [])
                 else:
+                    receipt = json.loads(processing_result['SHARED_MANIFEST_REFERENCE'])
+                    self.assertEqual(receipt['run_id'], result['run_id'])
+                    self.assertEqual(processing_result['MANIFEST'], str(root / 'run.json'))
                     self.assertTrue(result['shareable'])
                     self.assertEqual(result['outputs'][0]['path'], '03_terrainrgb_xyz/xyz.json')
 
