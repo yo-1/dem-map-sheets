@@ -150,9 +150,12 @@ def _read_verified(fd, name, size, digest, mount, *, collect=False):
             checksum.update(block)
             if collect:
                 data.extend(block)
+        # Windows path stat and descriptor stat can expose distinct creation/change times.
+        # Compare each source to its own baseline; the inode and volume were matched above.
+        named_baseline = before if isinstance(fd, Path) else opened
         if (checksum.hexdigest() != digest
                 or _signature(opened) != _signature(os.fstat(stream.fileno()))
-                or _signature(opened) != _signature(_named_stat(fd, name))):
+                or _signature(named_baseline) != _signature(_named_stat(fd, name))):
             raise OSError('共有ファイルが記録後に変更されました')
         return bytes(data)
 
