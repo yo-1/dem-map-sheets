@@ -57,7 +57,7 @@ class ExplicitMaskRevival(unittest.TestCase):
                 'source_nodata':None,**kw}
         if expect_stop:
             with self.assertRaises(NoDataCollisionError):run(config,out,gdal,osr)
-            record=json.loads((out/'run.json').read_text())
+            record=json.loads((out/'run.json').read_text(encoding='utf-8'))
             self.assertEqual(record['status'],'failed')
             self.assertFalse((out/'02_merged_dem.tif').exists())
             return record
