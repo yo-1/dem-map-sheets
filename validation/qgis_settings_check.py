@@ -106,16 +106,18 @@ def check_settings():
                     dialog.profile_buttons[0].click()
                 require(blank_profile.is_file(), 'Blank-CRS profile was not saved')
                 saved = json.loads(blank_profile.read_text(encoding='utf-8'))
-                require(saved['parameters'].get('CRS') == '', saved)
+                # A blank optional widget may serialize as a null QVariant
+                # or as an empty CRS string, depending on the QGIS version.
+                require('CRS' in saved['parameters'] and saved['parameters']['CRS'] in (None, ''), saved)
                 dialog.setParameters(params)
                 before = len(messages)
                 with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(blank_profile), 'JSON')):
                     dialog.profile_buttons[1].click()
                 current = portable(dialog.mainWidget().createProcessingParameters(
                     QgsProcessingParametersGenerator.Flag.SkipValidation))
-                require(current.get('CRS') == '', current)
+                require('CRS' in current and current['CRS'] in (None, ''), current)
                 require(not any(m['kind'] == 'warning' for m in messages[before:]), messages[before:])
-                require(not algorithm.parameterDefinition('CRS').checkValueIsAcceptable('', dialog.mainWidget().processing_context),
+                require(not algorithm.parameterDefinition('CRS').checkValueIsAcceptable(current['CRS'], dialog.mainWidget().processing_context),
                         'Unset CRS must remain invalid for processing')
             check('unset_crs_save_load_roundtrip', unset_crs_roundtrip)
 
