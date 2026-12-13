@@ -11,12 +11,15 @@
 | `merge_priority` | string | `last` / `first` / `auto` |
 
 `status` は処理の終了状態、`qa_status` は品質評価の状態で、互いに独立。
+`nodata_collision_mode`（`stop`／`overwrite`／`skip`、Issue #67）は出力NoData衝突時の扱いの選択で、
+`overwrite`／`skip` で続行した場合は `warnings` に `nodata_collision_overwritten`／
+`nodata_collision_skipped` が入り、衝突の構造化記録が `nodata_value_collisions` に残る。
 全NoData出力（`warnings` に `all_nodata_output`）でも `status=completed`・`qa_status=not_evaluated` のまま。
 
 ## completed のとき必須
 `input_type, source_count, warnings, source_dems, merged_dem, target_crs, cell_size,
 vertical_reference, vertical_conversion, output_nodata, work_retained`。
-任意: `priority_selection, input_report, nodata_value_collisions, source_datum_label,
+任意: `priority_selection, input_report, nodata_collision_mode, nodata_value_collisions, source_datum_label,
 proj_epsg_version, terrainrgb_xyz`。
 
 ## failed / cancelled のとき
@@ -92,6 +95,13 @@ work_retained_bytes, outputs_present`。
   電源断後の耐久性、提供者の認証は保証範囲外です。
 - 共有 JSON は許可リストで構築します。入力名、自由文、内部診断、PNG タイル、
   共有ファイル自身は成果物ハッシュ一覧に含めません。
+- `warnings` は固定コードのみを許可リストで通します（`all_nodata_output`、
+  `provenance_incomplete`、`nodata_collision_overwritten`、
+  `nodata_collision_skipped`）。出力NoData衝突を `overwrite`／`skip` で続行した
+  実行は、共有 JSON でも警告コードでクリーンな実行と区別できます。
+  `shareable` は警告の有無によらず、完了実行では `true` のままです。
+  警告コードの追加は値の追加のみのため、共有 JSON の `schema_version` は
+  `1` のままです。
 
 ## 内部の入力診断（input_report.json）
 

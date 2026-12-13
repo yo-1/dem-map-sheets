@@ -9,7 +9,7 @@ import stat
 import sys
 import uuid
 import numpy as np
-from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, crs_of, discover, nodata_collision_error, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
+from .input_sources import DEFAULTS as INPUT_DEFAULTS, DEFAULT_OUTPUT_NODATA, NoDataCollisionError, add_collision_detail, collision_cells, collision_entry, NoUsableInputError, _invalid_raster_reason, _warn_collision_action, crs_of, discover, nodata_collision_error, nodata_collision_mode_of, output_nodata_of, prepare_inputs, proj_epsg_version, validate_input
 from .map_sheets import intersecting_sheets, dimensions
 from .run_record import finalize_run_record
 from .run_manifest import failure_code, publish_manifest
@@ -146,7 +146,7 @@ def gtiff_options():
     return ['TILED=YES','COMPRESS=DEFLATE','PREDICTOR=3','BIGTIFF=IF_SAFER']
 
 
-def materialize_geotiff(source,dest,gdal,output_nodata=DEFAULT_OUTPUT_NODATA,notes=None):
+def materialize_geotiff(source,dest,gdal,output_nodata=DEFAULT_OUTPUT_NODATA,notes=None,collision_mode='stop'):
     # Write to a temporary sibling and rename, so a failure can never
     # leave a partial file at the final path (deliverable protection:
     # every output file is complete-or-absent).
@@ -211,10 +211,18 @@ def materialize_geotiff(source,dest,gdal,output_nodata=DEFAULT_OUTPUT_NODATA,not
         entry=collision_entry(source,'materialize',output_nodata,collisions,scan_detail) if collisions else None
         if notes is not None and collisions:
             notes.append(entry)
-        if collisions:
-            # Issue #8 independent audit (2026-11-11): never publish
-            # a file whose valid cells the new NoData metadata would
-            # reclassify as missing. Raising routes through the
+        if collisions and collision_mode=='overwrite':
+            # Issue #67 (案A): the operator chose to continue; the
+            # colliding cells keep the output NoData value and are
+            # read back as missing. The entry above stays in notes
+            # so the run records exactly what was overwritten.
+            pass
+        elif collisions:
+            # Issue #8 independent audit (2026-11-11): in stop mode
+            # never publish a file whose valid cells the new NoData
+            # metadata would reclassify as missing. In skip mode the
+            # caller catches this and drops the input (案B). Raising
+            # routes through the
             # except below, which removes the temporary file, so the
             # destination is never created.
             raise nodata_collision_error(source,output_nodata,collisions,[entry])
@@ -293,6 +301,7 @@ def _record_failure(out,work,config,exc,feedback,inputs=None,gdal=None,osr=None,
             outputs_present='unknown'
         record={'status':'cancelled' if (feedback is not None and feedback.isCanceled() and not isinstance(exc,NoDataCollisionError)) else 'failed',
             'error':str(exc),'merge_priority':config.get('merge_priority','last'),
+            'nodata_collision_mode':config.get('nodata_collision_mode','stop'),
             'work_dir':str(work),'work_retained':retained_mode,
             'work_removed_bytes':removed,'work_retained_bytes':retained,
             'outputs_present':outputs_present}
@@ -487,10 +496,33 @@ def _report_year(report):
     return years[0] if years and len(set(years))==1 else None
 
 
+def _collect_collisions(node,found=None,seen=None):
+    """Every nodata_value_collisions entry recorded anywhere in an
+    input report (per-source reports and dropped groups included),
+    de-duplicated, for the success manifest (Issue #67)."""
+    if found is None:found=[];seen=set()
+    if isinstance(node,dict):
+        for key,value in node.items():
+            if key=='nodata_value_collisions' and isinstance(value,list):
+                for entry in value:
+                    if not isinstance(entry,dict):continue
+                    marker=(str(entry.get('source')),entry.get('stage'),
+                            entry.get('role') or 'output',
+                            entry.get('nodata_collision_cells',entry.get('count')))
+                    if marker not in seen:
+                        seen.add(marker);found.append(entry)
+            else:
+                _collect_collisions(value,found,seen)
+    elif isinstance(node,(list,tuple)):
+        for item in node:_collect_collisions(item,found,seen)
+    return found
+
+
 def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None,owned=None):
     """Normalize each top-level source independently so provenance survives overlap selection."""
     metadata=load_priority_metadata(c.get('priority_metadata',''))
     meta_rows=_metadata_lookup(metadata,c['inputs'])
+    collision_mode=nodata_collision_mode_of(c)
     groups=[];dropped=[];counter=0
     for source_index,(source,meta) in enumerate(zip(c['inputs'],meta_rows),1):
         source_work=work/f'source_{source_index:05d}'
@@ -502,16 +534,49 @@ def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None,owned=None):
             # keep its record (D-2). With skipping off, prepare_inputs
             # raises the specific invalid-input error before this one,
             # so reaching here with skipping off stays fatal.
-            if not c.get('skip_invalid_rasters'):
+            # Issue #67: a source dropped by nodata_collision_mode=
+            # skip is dropped on that decision alone, independent of
+            # skip_invalid_rasters.
+            collision_skipped=bool(getattr(exc,'nodata_collision_skipped',False))
+            if not collision_skipped and not c.get('skip_invalid_rasters'):
                 raise
-            dropped.append({'source':str(source),'dropped':True,
-                            'ignored':[{'path':str(source),'reason':str(exc)}]})
+            record={'source':str(source),'dropped':True,
+                    'ignored':[{'path':str(source),'reason':str(exc)}]}
+            if collision_skipped:
+                record['nodata_collision_skipped_inputs']=getattr(exc,'skipped_inputs',[])
+                record['nodata_value_collisions']=getattr(exc,'detail',[])
+            dropped.append(record)
             continue
-        rasters=[];group_notes=[]
+        rasters=[];group_notes=[];group_dropped=False
         for path in prepared['inputs']:
             counter+=1;dest=source_dir/f'dem_{counter:05d}.tif'
-            rasters.append(materialize_geotiff(path,dest,gdal,output_nodata_of(c),group_notes))
+            notes_before=len(group_notes)
+            try:
+                rasters.append(materialize_geotiff(path,dest,gdal,output_nodata_of(c),
+                                                   group_notes,collision_mode=collision_mode))
+            except NoDataCollisionError as exc:
+                if collision_mode!='skip':
+                    raise
+                # 案B at the materialize enforcement point (passthrough
+                # inputs): drop the whole source group and remove the
+                # per-source DEMs already written for it.
+                _warn_collision_action(feedback,'skip',
+                    [{**e,'nodata_collision_cells':e.get('nodata_collision_cells',e.get('count'))}
+                     for e in getattr(exc,'detail',[])])
+                for written in rasters:
+                    Path(written).unlink(missing_ok=True)
+                    if owned is not None:owned['files'].pop(Path(written),None)
+                dropped.append({'source':str(source),'dropped':True,
+                                'ignored':[{'path':str(source),'reason':str(exc)}],
+                                'nodata_value_collisions':group_notes})
+                group_dropped=True
+                break
             if owned is not None:owned['files'][dest]=_product_identity(dest)
+            if (collision_mode=='overwrite' and len(group_notes)>notes_before
+                    and report.get('mode')=='raster_passthrough'):
+                _warn_collision_action(feedback,'overwrite',group_notes[notes_before:])
+        if group_dropped:
+            continue
         if group_notes:report.setdefault('nodata_value_collisions',[]).extend(group_notes)
         auto_year=_report_year(report)
         if meta['survey_year'] is None and auto_year is not None:meta['survey_year']=auto_year
@@ -528,8 +593,14 @@ def _prepare_source_groups(c,work,source_dir,gdal,osr,feedback=None,owned=None):
         group_vrt=_group_vrt(rasters,work/f'source_{source_index:05d}.vrt',gdal,output_nodata_of(c))
         groups.append(dict(source=source,rasters=rasters,vrt=group_vrt,metadata=meta,input_report=report))
     if not groups:
-        raise NoUsableInputError('使用可能なDEMが見つかりません（No usable DEMs found）: '
-            f'{len(dropped)} source(s) skipped as unusable')
+        error=NoUsableInputError('使用可能なDEMが見つかりません（No usable DEMs found）: '
+            f'{len(dropped)} source(s) skipped as unusable'
+            +('（nodata_collision_mode=skip による除外を含みます。'
+              '衝突の詳細は run.json の failure_detail を参照してください）'
+              if collision_mode=='skip' else ''))
+        detail=_collect_collisions(dropped)
+        if detail:error.detail=detail
+        raise error
     return groups, dropped
 
 
@@ -712,20 +783,48 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             report={'mode':'per_source','sources':[g['input_report'] for g in groups]+dropped}
         else:
             prepared,report=prepare_inputs(c,work,gdal,osr,feedback)
-            materialized=[];mat_notes=[]
+            collision_mode=nodata_collision_mode_of(c)
+            materialized=[];mat_notes=[];mat_skipped=[]
             for i,path in enumerate(prepared['inputs'],1):
                 if feedback is not None and feedback.isCanceled():raise RuntimeError('Cancelled（処理がキャンセルされました。途中まで生成された出力ファイルは不完全なため、使用しないでください）')
-                dest=source_dir/f'dem_{i:05d}.tif'
+                dest=source_dir/f'dem_{len(materialized)+1:05d}.tif'
+                notes_before=len(mat_notes)
                 try:
-                    materialized.append(materialize_geotiff(path,dest,gdal,out_nd,mat_notes))
+                    materialized.append(materialize_geotiff(path,dest,gdal,out_nd,mat_notes,
+                                                            collision_mode=collision_mode))
                     owned['files'][dest]=_product_identity(dest)
-                except NoDataCollisionError:
-                    # A collision stop is a specification decision,
-                    # not an unreadable input: keep its message intact.
-                    raise
+                    if (collision_mode=='overwrite' and len(mat_notes)>notes_before
+                            and report.get('mode')=='raster_passthrough'):
+                        _warn_collision_action(feedback,'overwrite',mat_notes[notes_before:])
+                except NoDataCollisionError as exc:
+                    if collision_mode!='skip':
+                        # A collision stop is a specification decision,
+                        # not an unreadable input: keep its message intact.
+                        raise
+                    # 案B at the materialize enforcement point
+                    # (passthrough inputs are not scanned by
+                    # normalize): drop this input, keep the record.
+                    _warn_collision_action(feedback,'skip',
+                        [{**e,'nodata_collision_cells':e.get('nodata_collision_cells',e.get('count'))}
+                         for e in getattr(exc,'detail',[])])
+                    mat_skipped.append({'source':str(path),'prepared_raster':str(path),
+                                        'collisions':mat_notes[notes_before:]})
                 except Exception as exc:
                     raise ValueError(_invalid_raster_reason(path,exc)) from exc
                 if feedback is not None:feedback.setProgress(min(55,5+50*i/max(1,len(prepared['inputs']))))
+            if mat_skipped:
+                report.setdefault('nodata_collision_skipped_inputs',[]).extend(mat_skipped)
+            if not materialized:
+                listing='、'.join(item['source'] for item in mat_skipped)
+                error=NoUsableInputError(
+                    '使用可能なDEMが見つかりません（No usable DEMs found）: '
+                    'nodata_collision_mode=skip により出力NoData衝突の入力を'
+                    f'除外した結果、使用可能な入力が0件になりました。除外した入力: {listing}。'
+                    '衝突の詳細は run.json の failure_detail（nodata_value_collisions）を参照してください。')
+                error.detail=mat_notes
+                error.nodata_collision_skipped=True
+                error.skipped_inputs=mat_skipped
+                raise error
             merged=merge_geotiffs(materialized,out/'02_merged_dem.tif',gdal,first_wins=(mode=='first'),output_nodata=out_nd)
             owned['files'][out/'02_merged_dem.tif']=_product_identity(merged)
             priority_report={'mode':mode}
@@ -735,13 +834,22 @@ def _run(config,output_dir,gdal,osr,feedback=None):
         # DEM: warn loudly, but do not fail the run - the cause may
         # be a legitimate (if useless) parameter combination.
         output_warnings=[]
-        # NoData collisions never reach this point as warnings:
-        # materialize_geotiff stops the run on any collision
-        # (passthrough inputs are not scanned by normalize, so
-        # materialization is their enforcement point; normalized
-        # inputs are stopped earlier, in prepare_inputs). mat_notes
-        # therefore stays empty on every successful run and the
-        # manifest field below remains an always-empty record.
+        # Issue #67: in stop mode collisions never reach this point
+        # (prepare_inputs / materialize_geotiff stop the run). In
+        # overwrite/skip mode the run continues, and every recorded
+        # collision is folded into the manifest with a warning, so a
+        # continued run is never indistinguishable from a clean one.
+        collision_mode=nodata_collision_mode_of(c)
+        collision_entries=_collect_collisions(report)
+        for entry in mat_notes:
+            if entry not in collision_entries:
+                collision_entries.append(entry)
+        output_collision_entries=[e for e in collision_entries
+                                  if (e.get('role') or 'output')=='output']
+        if output_collision_entries and collision_mode=='overwrite':
+            output_warnings.append('nodata_collision_overwritten')
+        elif output_collision_entries and collision_mode=='skip':
+            output_warnings.append('nodata_collision_skipped')
         if not _has_valid_cells(merged,gdal):
             message=('出力DEMの全セルがNoDataです。入力の標高値が1つも反映されていません。'
                 'セルサイズが入力範囲に対して大きすぎる、入力と出力の座標系・範囲のずれ、'
@@ -757,7 +865,8 @@ def _run(config,output_dir,gdal,osr,feedback=None):
             'source_dems':materialized,'merged_dem':merged,'target_crs':c['target_crs'],'cell_size':c['cell_size'],
             'vertical_reference':c['vertical_reference'],'vertical_conversion':False,'merge_priority':mode,
             'priority_selection':priority_report,'input_report':report,'output_nodata':out_nd,
-            'nodata_value_collisions':mat_notes,
+            'nodata_collision_mode':collision_mode,
+            'nodata_value_collisions':collision_entries,
             'source_datum_label':datum_labels[0] if len(datum_labels)==1 else (datum_labels or None),
             'proj_epsg_version':proj_epsg_version(osr),
             'work_retained':'all' if config.get('keep_work') else 'none'}

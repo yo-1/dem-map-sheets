@@ -28,7 +28,7 @@ except ImportError:
     from gsi_dem import parse_dem
     from forest_dem import expand_sources, classify_sources, read_lem, autodetect_xyz
 DEFAULTS = dict(input_type='raster', recursive=True, normalize_rasters=False,
-    skip_invalid_rasters=False,
+    skip_invalid_rasters=False, nodata_collision_mode='stop',
     input_crs='', vertical_reference='', text_delimiter='comma', text_encoding='utf-8-sig',
     text_skip_rows=1, text_columns=[1,2,3], text_axis_order='east_north',
     text_mode='grid', text_grid_cell=1.0, point_method='idw', point_radius=2.0,
@@ -216,6 +216,24 @@ def check_output_nodata(value):
     return float(value)
 
 
+NODATA_COLLISION_MODES = ('stop', 'overwrite', 'skip')
+
+
+def nodata_collision_mode_of(c):
+    """Effective output-NoData collision mode (Issue #67): 'stop'
+    (default, the pre-0.4.0 safety stop), 'overwrite' (continue; the
+    colliding cells become missing in the output) or 'skip' (drop the
+    colliding input and continue, listing what was dropped). Only
+    output-NoData collisions (role 'output') honour the mode;
+    input_declared / input_mask_revival / point collisions always
+    stop. Direct engine callers without the key get 'stop'."""
+    mode = c.get('nodata_collision_mode', 'stop')
+    if mode not in NODATA_COLLISION_MODES:
+        raise ValueError('nodata_collision_mode must be stop, overwrite or skip'
+                         '（出力NoData衝突時の扱いは stop／overwrite／skip のいずれかを指定してください）')
+    return mode
+
+
 def output_nodata_of(c):
     """Effective output NoData for a pipeline config: the configured
     value when present (validate_input checks it), else the default.
@@ -239,6 +257,8 @@ def validate_input(c):
         raise ValueError('cell_size must be finite and positive（セルサイズは有限の正数を指定してください）')
     if 'output_nodata' in c:
         check_output_nodata(c['output_nodata'])
+    if 'nodata_collision_mode' in c:
+        nodata_collision_mode_of(c)
     if 'target_crs' in c and (not isinstance(c['target_crs'],str)
             or not c['target_crs'].strip()):
         raise ValueError('target_crs is required（対象CRSを指定してください）')
@@ -768,7 +788,7 @@ def infer_grid_cell(path,c,feedback=None):
 
 
 
-def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None,notes=None):
+def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None,notes=None,group_info=None):
     groups=[];base=None
     for path in paths:
         ds=gdal.Open(path);srs=ds.GetSpatialRef();gt=ds.GetGeoTransform()
@@ -789,8 +809,13 @@ def normalize_gsi_groups(paths,work,c,gdal,osr,feedback=None,notes=None):
         mosaic=gdal.BuildVRT(str(mosaicpath),files,resolution='highest',srcNodata=NODATA,VRTNodata=NODATA,strict=True)
         if mosaic is None:raise RuntimeError('GSI mosaic failed')
         mosaic.FlushCache();mosaic=None
-        results.append(normalize(mosaicpath,work/f'aligned_group_{i:06d}.tif',
-            {**c,'input_crs':'','max_input_pixels':c['max_pixels']},gdal,osr,feedback,False,notes))
+        result=normalize(mosaicpath,work/f'aligned_group_{i:06d}.tif',
+            {**c,'input_crs':'','max_input_pixels':c['max_input_pixels']},gdal,osr,feedback,False,notes)
+        results.append(result)
+        if group_info is not None:
+            # Lets the caller map a collision recorded against the
+            # mosaic back to the group output (skip mode, Issue #67).
+            group_info.append({'mosaic':str(mosaicpath),'files':list(files),'result':result})
     return results
 
 
@@ -990,6 +1015,21 @@ def _record_input_safety_stop(report, error, save, feedback):
     _save_input_diagnostic(save, feedback)
 
 
+def _warn_collision_action(feedback, mode, entries):
+    """One feedback warning naming every input a non-stop collision
+    mode acted on (Issue #67), so continuing is never silent."""
+    listing='、'.join(f"{e['source']}（{e['nodata_collision_cells']}件）" for e in entries)
+    if mode=='overwrite':
+        message=('NoData衝突でも上書きして続行します（衝突セルは欠測になります）: '
+                 f'{listing}。詳細は run.json の nodata_value_collisions を参照してください。'
+                 'なお、入力宣言NoData近傍・マスク復活・点群の衝突はこの設定でも停止します。')
+    else:
+        message=('出力NoData衝突のため、次の入力を飛ばして続行します: '
+                 f'{listing}。詳細は run.json の nodata_value_collisions を参照してください。'
+                 'なお、入力宣言NoData近傍・マスク復活・点群の衝突はこの設定でも停止します。')
+    warn_processing(feedback, message)
+
+
 def prepare_inputs(c,work,gdal,osr,feedback=None):
     if c['input_type']=='raster' and not c['normalize_rasters'] and not c['input_crs']:
         # Passthrough must not be a blind spot: the inputs are never
@@ -999,6 +1039,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
         # policy as the normalize path: stop explicitly by default,
         # or record and skip when skip_invalid_rasters is set.
         report={'mode':'raster_passthrough','ignored':[],
+                'nodata_collision_mode':nodata_collision_mode_of(c),
                 'skip_invalid_rasters':bool(c.get('skip_invalid_rasters',False))}
         kept=[];revivals=[]
         directory = Path(work)
@@ -1086,6 +1127,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
     work=Path(work);work.mkdir(parents=True,exist_ok=False)
     report={'status':'running','input_type':c['input_type'],'sources':[],
              'ignored':[], 'skip_invalid_rasters':c.get('skip_invalid_rasters', False),
+             'nodata_collision_mode':nodata_collision_mode_of(c),
             'vertical_reference':c['vertical_reference'],'vertical_conversion':False}
     diagnostic_identity = directory_identity(work)
 
@@ -1094,7 +1136,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
 
     def save():
         _save_input_diagnostic(save_report, feedback)
-    save();outputs=[];ordinal=0
+    save();outputs=[];output_keys=[];ordinal=0
     notes=[]
     def fold_notes():
         # Per-source NoData scan results from normalize(): non-finite
@@ -1112,6 +1154,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
             try:from .point_inputs import points_to_rasters
             except ImportError:from point_inputs import points_to_rasters
             outputs,detail=points_to_rasters(c,work,gdal,osr,feedback)
+            output_keys=[{'match':None,'source':None} for _ in outputs]
             report.update(detail)
         elif c['input_type']=='forest':
             expanded,archives=expand_sources(c['inputs'],work)
@@ -1169,6 +1212,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                     report['detected'].append({'path':str(path),'kind':'geotiff' if embedded else 'tiff_worldfile'})
                 aligned=work/f'aligned_{ordinal:06d}.tif'
                 outputs.append(normalize(raw,aligned,source,gdal,osr,feedback,kind=='raster',notes=notes))
+                output_keys.append({'match':str(raw),'source':str(path)})
                 report['sources'].append({'path':str(path),'kind':kind});save()
             if len(report['ignored'])>20 and feedback is not None:
                 feedback.pushWarning(f"入力を無視: ほか {len(report['ignored'])-20} 件（詳細は input_report.json を参照）")
@@ -1195,6 +1239,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                                     raster_write(raw,a,gt,crs,gdal)
                                     del a
                                     outputs.append(str(raw))
+                                    output_keys.append({'match':str(raw),'source':path})
                                     report['sources'].append({'path':path,'member':entry.filename,**meta})
                                     gsi_datums.add(meta['original_srs'].lower())
                     else:
@@ -1205,6 +1250,7 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                             if not crs.IsGeographic():raise ValueError('GSI input_crs must be geographic')
                             raster_write(raw,a,gt,crs,gdal);del a
                             outputs.append(str(raw))
+                            output_keys.append({'match':str(raw),'source':path})
                             report['sources'].append({'path':path,**meta});gsi_datums.add(meta['original_srs'].lower())
                     if len(outputs)>c['max_input_files']:raise ValueError('Too many DEM members')
                 else:
@@ -1231,8 +1277,10 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                             ordinal-=1
                             continue
                         outputs.append(aligned)
+                        output_keys.append({'match':str(path),'source':str(path)})
                     else:
                         outputs.append(normalize(raw,work/f'aligned_{ordinal:06d}.tif',c,gdal,osr,feedback,False,notes))
+                        output_keys.append({'match':str(raw),'source':str(path)})
                 save()
             if c['input_type']=='raster' and len(report['ignored'])>20 and feedback is not None:
                 feedback.pushWarning(f"入力を無視: ほか {len(report['ignored'])-20} 件（詳細は input_report.json を参照）")
@@ -1240,7 +1288,18 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
             if any('jgd2024' in d for d in gsi_datums) and any('jgd2011' in d or 'jgd2000' in d for d in gsi_datums):
                 raise ValueError('GSI old/new datum labels are mixed. Unify elevation realizations before merging.')
             if c['input_type']=='gsi' and outputs:
-                outputs=normalize_gsi_groups(outputs,work,c,gdal,osr,feedback,notes)
+                group_info=[]
+                grouped=normalize_gsi_groups(outputs,work,c,gdal,osr,feedback,notes,group_info)
+                by_output=dict(zip(outputs,output_keys))
+                output_keys=[]
+                for info in group_info:
+                    sources=[]
+                    for member in info['files']:
+                        source=by_output.get(member,{}).get('source')
+                        if source and source not in sources:sources.append(source)
+                    output_keys.append({'match':info['mosaic'],
+                                        'source':sources[0] if len(sources)==1 else sources})
+                outputs=grouped
         if any(isinstance(s,dict) and str(s.get('original_srs','')).lower() in
                ('fguuid:jgd2011.bl','fguuid:jgd2024.bl') for s in report['sources']):
             # r6: newer EPSG datasets label this horizontal CRS
@@ -1265,6 +1324,50 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
             raise ValueError('使用可能なDEMが見つかりません（No usable DEMs found (XML may contain metadata only)）')
         fold_notes()
         collisions=report.get('nodata_value_collisions') or []
+        collision_mode=nodata_collision_mode_of(c)
+        if collisions and collision_mode!='stop':
+            # Issue #67: only output-NoData collisions honour the
+            # mode. Any input_declared / input_mask_revival entry
+            # keeps the safety stop below, whatever the mode says.
+            output_entries=[e for e in collisions if (e.get('role') or 'output')=='output']
+            if len(output_entries)==len(collisions):
+                if collision_mode=='overwrite':
+                    report['nodata_collision_action']='overwritten'
+                    _warn_collision_action(feedback,'overwrite',output_entries)
+                    collisions=[]
+                else:
+                    colliding={str(e['source']) for e in output_entries}
+                    kept_outputs=[];kept_keys=[];skipped=[];matched=set()
+                    for output,key in zip(outputs,output_keys):
+                        if key.get('match') in colliding:
+                            matched.add(key['match'])
+                            skipped.append({'source':key.get('source'),
+                                            'prepared_raster':output,
+                                            'collisions':[e for e in output_entries
+                                                          if str(e['source'])==key['match']]})
+                        else:
+                            kept_outputs.append(output);kept_keys.append(key)
+                    if matched==colliding:
+                        outputs=kept_outputs;output_keys=kept_keys
+                        report['nodata_collision_action']='skipped'
+                        report['nodata_collision_skipped_inputs']=skipped
+                        _warn_collision_action(feedback,'skip',output_entries)
+                        collisions=[]
+                        if not outputs:
+                            listing='、'.join(str(item['source']) for item in skipped)
+                            error=NoUsableInputError(
+                                '使用可能なDEMが見つかりません（No usable DEMs found）: '
+                                'nodata_collision_mode=skip により出力NoData衝突の入力を'
+                                f'除外した結果、使用可能な入力が0件になりました。除外した入力: {listing}。'
+                                '衝突の詳細は run.json の failure_detail（nodata_value_collisions）を参照してください。')
+                            error.detail=[{k:v for k,v in e.items()
+                                           if k not in ('nonfinite_cells','nodata_collision_cells')}
+                                          for e in output_entries]
+                            error.nodata_collision_skipped=True
+                            error.skipped_inputs=skipped
+                            raise error
+                    # An unidentifiable colliding input cannot be
+                    # skipped safely: fall through to the stop below.
         if collisions:
             # Issue #8 independent audit (2026-11-11): warning-and-
             # continue is not acceptable - a valid cell equal to the
@@ -1320,6 +1423,12 @@ def prepare_inputs(c,work,gdal,osr,feedback=None):
                     if by_role['input_mask_revival']:
                         extra+=f" なお、明示マスク無効セルの復活リスクも {by_role['input_mask_revival']} 件あります（詳細は同じ failure_detail）。"
                 error=NoDataCollisionError(str(error)+extra)
+                error.detail=detail
+            if collision_mode!='stop':
+                detail=error.detail
+                error=NoDataCollisionError(str(error)+
+                    ' なお、nodata_collision_mode の overwrite／skip は出力NoData衝突のみが対象で、'
+                    '入力宣言NoData近傍・マスク復活・点群の衝突はこの設定でも停止します。')
                 error.detail=detail
             raise error
         report.update(status='completed',prepared_rasters=outputs);save()
