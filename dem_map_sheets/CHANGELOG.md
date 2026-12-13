@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 - 未リリース
+
+- 出力NoData衝突時の扱いを作業者が選べるようにした（Issue #67）。パラメータ `NODATA_COLLISION`／設定キー `nodata_collision_mode` の3択で、既定は従来どおり安全停止（`stop`）。`overwrite` は「NoData衝突でも上書きします（衝突セルは欠測になります）」として続行し、`skip` は衝突した入力を飛ばして続行し一覧を出す。対象は出力NoData衝突のみで、入力宣言NoData近傍・マスク復活・点群の衝突は設定によらず停止する。続行した場合も衝突は `run.json` の `nodata_value_collisions` と `warnings`（`nodata_collision_overwritten`／`nodata_collision_skipped`）に記録され、選択したモードも `nodata_collision_mode` として残る。skip後に使用可能な入力が0件の場合は除外一覧を記録してエラー終了する。
+
 ## 0.3.0 - 2026-11-26
 
 - 明示マスク（内部マスクバンド・外部 .msk）を併用する入力と、`source_nodata` で欠測定義を上書きした入力でも、宣言NoData近傍の有効値が無通知で欠測化する場合を検出して停止するよう修正（Issue #29、PR #36）。従来の検査は宣言NoDataのみの入力が対象で、明示マスク併用時はマスクが全セル有効でも処理は completed のまま有効セルが失われていた。対象入力・該当値・件数を `run.json` の `failure_detail` に記録して停止する。

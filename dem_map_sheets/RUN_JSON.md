@@ -11,12 +11,15 @@
 | `merge_priority` | string | `last` / `first` / `auto` |
 
 `status` は処理の終了状態、`qa_status` は品質評価の状態で、互いに独立。
+`nodata_collision_mode`（`stop`／`overwrite`／`skip`、Issue #67）は出力NoData衝突時の扱いの選択で、
+`overwrite`／`skip` で続行した場合は `warnings` に `nodata_collision_overwritten`／
+`nodata_collision_skipped` が入り、衝突の構造化記録が `nodata_value_collisions` に残る。
 全NoData出力（`warnings` に `all_nodata_output`）でも `status=completed`・`qa_status=not_evaluated` のまま。
 
 ## completed のとき必須
 `input_type, source_count, warnings, source_dems, merged_dem, target_crs, cell_size,
 vertical_reference, vertical_conversion, output_nodata, work_retained`。
-任意: `priority_selection, input_report, nodata_value_collisions, source_datum_label,
+任意: `priority_selection, input_report, nodata_collision_mode, nodata_value_collisions, source_datum_label,
 proj_epsg_version, terrainrgb_xyz`。
 
 ## failed / cancelled のとき

@@ -125,6 +125,13 @@
     "output_nodata": {
       "type": "number"
     },
+    "nodata_collision_mode": {
+      "enum": [
+        "stop",
+        "overwrite",
+        "skip"
+      ]
+    },
     "nodata_value_collisions": {
       "type": "array"
     },

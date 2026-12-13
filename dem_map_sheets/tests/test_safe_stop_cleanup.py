@@ -33,7 +33,7 @@ class SafeStopCleanupTests(unittest.TestCase):
                 cfg={'input_type':'raster','inputs':[str(Path(root)/'a.tif')],
                      'target_crs':'EPSG:6677','cell_size':1,'merge_priority':'first',
                      'keep_work':keep}
-                def materialize(path,dest,*args):
+                def materialize(path,dest,*args,**kwargs):
                     if path=='second':
                         exc=NoDataCollisionError('collision')
                         exc.detail={'role':'input_declared'}
@@ -61,7 +61,7 @@ class SafeStopCleanupTests(unittest.TestCase):
             collision = NoDataCollisionError('original collision')
             collision.detail = {'role': 'output'}
 
-            def materialize(path, dest, *args):
+            def materialize(path, dest, *args, **kwargs):
                 if path == 'second':
                     raise collision
                 Path(dest).write_bytes(b'dem')

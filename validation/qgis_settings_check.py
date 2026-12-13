@@ -20,7 +20,7 @@ from dem_map_sheets.settings_dialog import SettingsDialog, portable
 from dem_map_sheets.profiles import resolve_vertical, save_profile
 
 
-EXPECTED_VERSION = '0.3.2'
+EXPECTED_VERSION = '0.4.0'
 
 
 def check_settings():

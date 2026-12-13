@@ -62,6 +62,17 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterNumber.Type.Double, optional=True))
         self.addParameter(QgsProcessingParameterNumber('OUTPUT_NODATA','出力DEMのNoData値',
             QgsProcessingParameterNumber.Type.Double, defaultValue=-9999.0))
+        nodata_collision = QgsProcessingParameterEnum('NODATA_COLLISION',
+            '出力NoData衝突時の扱い（入力宣言・マスク復活・点群の衝突は常時停止）',
+            ['停止する（既定）',
+             'NoData衝突でも上書きします（衝突セルは欠測になります）',
+             '衝突した入力を飛ばして続行する（一覧を記録）'],defaultValue=0)
+        nodata_collision.setHelp(
+            '有効な標高セルが出力NoData値と一致（またはGDALが欠測と読み取る近傍）した場合の扱いです。'
+            '既定は安全停止です。上書きを選ぶと衝突セルは欠測として出力され、'
+            '飛ばすを選ぶと衝突した入力を除外して続行します。どちらも衝突の記録と警告が run.json に残ります。'
+            '入力宣言NoData近傍・マスク復活・点群の衝突は、この設定によらず停止します。')
+        self.addParameter(nodata_collision)
         self.addParameter(QgsProcessingParameterEnum('MERGE_PRIORITY','重複時の優先順',
             ['後に並ぶ入力を優先','先に並ぶ入力を優先','自動判定（計測年度→精度→グラウンド点密度→2500図郭充足率）'],defaultValue=2))
         self.addParameter(QgsProcessingParameterFile('PRIORITY_METADATA','自動優先用メタデータCSV/JSON（任意）',
@@ -148,6 +159,7 @@ class DEMMapSheetsAlgorithm(QgsProcessingAlgorithm):
             normalize_rasters=True,input_crs=source_crs.toWkt() if source_set else '',target_crs=target.toWkt(),
             vertical_reference=vertical,cell_size=self.parameterAsDouble(parameters,'CELL',context),
             source_nodata=nd,output_nodata=self.parameterAsDouble(parameters,'OUTPUT_NODATA',context),
+            nodata_collision_mode=['stop','overwrite','skip'][self.parameterAsEnum(parameters,'NODATA_COLLISION',context)],
             max_pixels=25000000,max_input_pixels=25000000,max_input_files=100000,
             lidar_mode=['classified','ground_only','auto'][self.parameterAsEnum(parameters,'LIDAR_MODE',context)],
             ground_classes=classes,pdal_path=self.parameterAsFile(parameters,'PDAL',context),
