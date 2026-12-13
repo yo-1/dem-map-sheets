@@ -95,6 +95,13 @@ work_retained_bytes, outputs_present`。
   電源断後の耐久性、提供者の認証は保証範囲外です。
 - 共有 JSON は許可リストで構築します。入力名、自由文、内部診断、PNG タイル、
   共有ファイル自身は成果物ハッシュ一覧に含めません。
+- `warnings` は固定コードのみを許可リストで通します（`all_nodata_output`、
+  `provenance_incomplete`、`nodata_collision_overwritten`、
+  `nodata_collision_skipped`）。出力NoData衝突を `overwrite`／`skip` で続行した
+  実行は、共有 JSON でも警告コードでクリーンな実行と区別できます。
+  `shareable` は警告の有無によらず、完了実行では `true` のままです。
+  警告コードの追加は値の追加のみのため、共有 JSON の `schema_version` は
+  `1` のままです。
 
 ## 内部の入力診断（input_report.json）
 

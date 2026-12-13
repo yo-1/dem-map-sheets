@@ -29,7 +29,8 @@ VERTICAL_CODES = {
     '測地成果2011（標高）': 'jgd2011_height',
     '測地成果2024（標高）': 'jgd2024_height',
 }
-WARNING_CODES = ('all_nodata_output', 'provenance_incomplete')
+WARNING_CODES = ('all_nodata_output', 'provenance_incomplete',
+                 'nodata_collision_overwritten', 'nodata_collision_skipped')
 FAILURE_CODES = frozenset(('input_mask_revival', 'nodata_collision', 'input_not_found',
                            'post_process_failed', 'cancelled', 'unknown'))
 

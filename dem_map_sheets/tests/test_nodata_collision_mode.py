@@ -86,6 +86,11 @@ class CollisionModeCase(unittest.TestCase):
         record = json.loads((out / 'run.json').read_text(encoding='utf-8'))
         return manifest, out, feedback, record
 
+    def shared_manifest(self, out):
+        paths = list(Path(out).glob('shared/*/run_manifest.json'))
+        self.assertEqual(len(paths), 1)
+        return json.loads(paths[0].read_text(encoding='utf-8'))
+
     def read(self, path):
         ds = gdal.Open(str(path))
         array = ds.GetRasterBand(1).ReadAsArray()
@@ -143,6 +148,26 @@ class NormalizePathTests(CollisionModeCase):
         self.assertTrue(any('飛ばして' in w for w in feedback.warnings))
         array, _nodata = self.read(manifest['merged_dem'])
         self.assertTrue(np.all(array == 50.0))
+
+    def test_shared_manifest_carries_collision_warnings(self):
+        # The shared manifest is what a third party receives: a run
+        # continued past a collision must not look clean there.
+        _manifest, out, _feedback, _record = self.run_dem(
+            [self.bad], nodata_collision_mode='overwrite')
+        shared = self.shared_manifest(out)
+        self.assertEqual(shared['warnings'], ['nodata_collision_overwritten'])
+        self.assertTrue(shared['shareable'])
+
+        _manifest, out, _feedback, _record = self.run_dem(
+            [self.bad, self.good], nodata_collision_mode='skip')
+        shared = self.shared_manifest(out)
+        self.assertEqual(shared['warnings'], ['nodata_collision_skipped'])
+        self.assertTrue(shared['shareable'])
+
+        _manifest, out, _feedback, _record = self.run_dem([self.good])
+        shared = self.shared_manifest(out)
+        self.assertEqual(shared['warnings'], [])
+        self.assertTrue(shared['shareable'])
 
     def test_skip_with_nothing_left_fails_and_records(self):
         out = self.root / 'skip_empty'

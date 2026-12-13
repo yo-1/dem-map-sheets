@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -106,6 +105,26 @@ class SharedManifestTests(unittest.TestCase):
         artifact.write_bytes(b'evil')
         with self.assertRaises(OSError):
             shared.verify_publication(self.root, ref)
+
+    def test_nodata_collision_warnings_reach_shared_manifest(self):
+        # Issue #67 follow-up: a run continued past an output NoData
+        # collision must stay distinguishable in the shared manifest,
+        # while remaining shareable.
+        for code in ('nodata_collision_overwritten', 'nodata_collision_skipped'):
+            root = self.fresh(code)
+            record = self.complete()
+            record['warnings'] = [code]
+            ref = self.publish(record, root)
+            self.assertIsNotNone(ref, code)
+            result = shared.verify_publication(root, ref)
+            self.assertEqual(result['warnings'], [code])
+            self.assertTrue(result['shareable'])
+            self.assertEqual(result['status'], 'completed')
+        clean = self.fresh('clean')
+        ref = self.publish(self.complete(), clean)
+        result = shared.verify_publication(clean, ref)
+        self.assertEqual(result['warnings'], [])
+        self.assertTrue(result['shareable'])
 
     def test_failed_and_cancelled_are_diagnostic_only(self):
         for status, code in (('failed', 'input_mask_revival'), ('cancelled', 'cancelled')):
